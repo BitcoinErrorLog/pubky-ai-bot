@@ -38,7 +38,7 @@ export interface TagSearchHit {
 
 export type Influencer = z.infer<typeof influencersSchema>[number];
 
-function parsePostView(body: unknown): PostView | null {
+export function parsePostView(body: unknown): PostView | null {
   const view = postViewSchema.safeParse(body);
   if (!view.success) return null;
   const { details } = view.data;
