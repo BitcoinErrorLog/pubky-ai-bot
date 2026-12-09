@@ -161,7 +161,7 @@ services:
       # provisioned via ops/sql/bootstrap-pubchi-init.sql and bootstrap-pubchi-grants.sql.
       DATABASE_URL: ${PUBCHI_RUNTIME_DB_URL:-postgres://pubchi_migrator:${PUBCHI_POSTGRES_PASSWORD}@pubchi-postgres:5432/pubchi}
       JEB_BRAIN: ${JEB_BRAIN:-moonshot}
-      JEB_MODEL: ${JEB_MODEL:-kimi-k3}
+      JEB_MODEL: ${JEB_MODEL:-kimi-k3.1-pro}
       JEB_MODEL_API_KEY: ${JEB_MODEL_API_KEY:?set JEB_MODEL_API_KEY}
       JEB_NEXUS_URL: ${JEB_NEXUS_URL:-https://nexus.staging.pubky.app}
       JEB_SCOUT_URL: ${JEB_SCOUT_URL:-https://nexus-scout.pubky.app}

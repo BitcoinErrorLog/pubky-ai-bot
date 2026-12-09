@@ -87,6 +87,8 @@ SELECT format('ALTER DATABASE %I OWNER TO %I', :'pubchi_db', :'migrator_role')
 
 \connect :"pubchi_db"
 
+REVOKE CONNECT, TEMP ON DATABASE :"pubchi_db" FROM PUBLIC;
+REVOKE TEMP ON DATABASE :"pubchi_db" FROM :"runtime_role";
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 REVOKE CREATE ON SCHEMA public FROM :"runtime_role";
 

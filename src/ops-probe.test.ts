@@ -89,9 +89,24 @@ describe("scripts/ops/pubchi-probe evaluation helpers", () => {
     });
     expect(slow.pass).toBe(false);
     expect(slow.failure_reason).toMatch(/exceeded/);
+
+    const fallbackUsed = evaluateProbeCase(
+      "c6-draft",
+      200,
+      5000,
+      {
+        run_id: "r6b",
+        summary: "Draft ready.",
+        section: "draft_post",
+        draft_post: { kind: "short", content: "Fallback draft." },
+      },
+      { fallbackDelta: 1, lastAnsweredRole: "fallback" },
+    );
+    expect(fallbackUsed.pass).toBe(false);
+    expect(fallbackUsed.failure_reason).toMatch(/primaryOnly/);
   });
 
-  it("validates web, rank-users, and non-200 error capture", () => {
+  it("validates web (rejecting graph sources-only responses), rank-users, and non-200 error capture", () => {
     const webOk = evaluateProbeCase("web", 200, 2000, {
       run_id: "r7",
       summary: "Recent ETF flows.",
@@ -100,14 +115,14 @@ describe("scripts/ops/pubchi-probe evaluation helpers", () => {
     });
     expect(webOk.pass).toBe(true);
 
-    const webEmpty = evaluateProbeCase("web", 200, 2000, {
+    const webGraphOnly = evaluateProbeCase("web", 200, 2000, {
       run_id: "r8",
-      summary: "No web basis.",
-      basis: "model",
+      summary: "Graph only response.",
+      basis: "graph",
       citations: [],
-      sources: [],
+      sources: ["pubky://9o6xrx8wgqu48dmb47uep6w3dgbwdnf5jgw83gbeuxg9yi7x444y/pub/pubky.app/posts/ABC1234567890"],
     });
-    expect(webEmpty.pass).toBe(false);
+    expect(webGraphOnly.pass).toBe(false);
 
     const rankErr = evaluateProbeCase("rank-users", 503, 500, {
       error: "UPSTREAM_UNAVAILABLE",

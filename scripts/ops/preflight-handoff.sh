@@ -32,7 +32,12 @@ set -u
 PASS=0
 FAIL=0
 SKIP=0
-PSQL_LAST_ERR=""
+PSQL_ERR_FILE="$(mktemp)"
+trap 'rm -f "$PSQL_ERR_FILE"' EXIT
+
+last_psql_err() {
+  cat "$PSQL_ERR_FILE" 2>/dev/null || true
+}
 
 ok()   { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$1"; }
 bad()  { FAIL=$((FAIL + 1)); printf 'FAIL  %s\n' "$1"; }
@@ -190,16 +195,25 @@ psqlq() {
   local sql="$2"
   local err_file out rc
   err_file="$(mktemp)"
+  : > "$PSQL_ERR_FILE"
   out="$(PGCONNECT_TIMEOUT=10 psql "$url" -X -A -t -q -v ON_ERROR_STOP=1 -c "$sql" 2>"$err_file")"
   rc=$?
   if [ "$rc" -ne 0 ]; then
-    PSQL_LAST_ERR="$(sed -E 's#postgres(ql)?://[^[:space:]]+#<redacted-url>#g; s/password=[^[:space:]]+/password=<redacted>/gi' "$err_file" | tr '\n' ' ' | cut -c1-160)"
+    sed -E 's#postgres(ql)?://[^[:space:]]+#<redacted-url>#g; s/password=[^[:space:]]+/password=<redacted>/gi' "$err_file" \
+      | tr '\n' ' ' | cut -c1-160 > "$PSQL_ERR_FILE"
     rm -f "$err_file"
     return "$rc"
   fi
-  PSQL_LAST_ERR=""
   rm -f "$err_file"
   printf '%s' "$out"
+}
+
+err_suffix() {
+  local e
+  e="$(last_psql_err)"
+  if [ -n "$e" ]; then
+    printf ' (%s)' "$e"
+  fi
 }
 
 version_at_least() {
@@ -233,38 +247,38 @@ if [ -n "${JEB_DATABASE_URL:-}" ]; then
     if v="$(psqlq "$JEB_DATABASE_URL" "select current_setting('server_version_num')::int/10000")" && [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 16 ]; then
       ok "jeb db server major $v"
     else
-      bad "jeb db server version '${v:-unreachable}'${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "jeb db server version '${v:-unreachable}'$(err_suffix)"
     fi
 
     if vec="$(psqlq "$JEB_DATABASE_URL" "select extversion from pg_extension where extname='vector'")" && [ -n "$vec" ] && version_at_least "$vec" 0 8; then
       ok "jeb db extension vector $vec (>= 0.8)"
     else
-      bad "jeb db extension vector '${vec:-missing}' (need >= 0.8)${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "jeb db extension vector '${vec:-missing}' (need >= 0.8)$(err_suffix)"
     fi
 
     if trgm="$(psqlq "$JEB_DATABASE_URL" "select extversion from pg_extension where extname='pg_trgm'")" && [ -n "$trgm" ]; then
       ok "jeb db extension pg_trgm $trgm"
     else
-      bad "jeb db extension pg_trgm missing${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "jeb db extension pg_trgm missing$(err_suffix)"
     fi
 
     if h="$(psqlq "$JEB_DATABASE_URL" "select coalesce(max(id),0) from public.migrations")" && [ "$h" = "$expected_jeb_head" ]; then
       ok "jeb migrations head $h"
     else
-      bad "jeb migrations head '${h:-error}' expected $expected_jeb_head${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "jeb migrations head '${h:-error}' expected $expected_jeb_head$(err_suffix)"
     fi
 
     if su="$(psqlq "$JEB_DATABASE_URL" "select rolsuper from pg_roles where rolname=current_user")" && [ "$su" = "f" ]; then
       ok "jeb role is not superuser"
     else
-      bad "jeb role is superuser or unknown ('${su:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "jeb role is superuser or unknown ('${su:-error}')$(err_suffix)"
     fi
 
     for t in handled_mentions publish_requests published work_queue knowledge_chunks; do
       if n="$(psqlq "$JEB_DATABASE_URL" "select count(*) from public.$t")" && [[ "$n" =~ ^[0-9]+$ ]]; then
         ok "jeb table $t rows=$n"
       else
-        bad "jeb table $t unreadable${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+        bad "jeb table $t unreadable$(err_suffix)"
       fi
     done
   else
@@ -280,79 +294,104 @@ if [ -n "${PUBCHI_RUNTIME_DATABASE_URL:-}" ]; then
     if h="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select coalesce(max(version),0) from public.pubchi_migrations")" && [ "$h" = "$expected_pubchi_head" ]; then
       ok "pubchi migrations head $h"
     else
-      bad "pubchi migrations head '${h:-error}' expected $expected_pubchi_head${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "pubchi migrations head '${h:-error}' expected $expected_pubchi_head$(err_suffix)"
     fi
 
     if su="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select rolsuper from pg_roles where rolname=current_user")" && [ "$su" = "f" ]; then
       ok "pubchi runtime role is not superuser"
     else
-      bad "pubchi runtime role superuser flag '${su:-error}'${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "pubchi runtime role superuser flag '${su:-error}'$(err_suffix)"
     fi
 
     for priv in SELECT INSERT DELETE; do
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.scout_queries','$priv')")" && [ "$r" = "t" ]; then
         ok "scout_queries $priv granted to current_user"
       else
-        bad "scout_queries $priv missing for current_user ('${r:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+        bad "scout_queries $priv missing for current_user ('${r:-error}')$(err_suffix)"
       fi
     done
     if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.scout_queries','UPDATE')")" && [ "$r" = "f" ]; then
       ok "scout_queries UPDATE not granted"
     else
-      bad "scout_queries UPDATE granted or unknown ('${r:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "scout_queries UPDATE granted or unknown ('${r:-error}')$(err_suffix)"
     fi
 
     for priv in SELECT INSERT DELETE; do
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.pubchi_nonces','$priv')")" && [ "$r" = "t" ]; then
         ok "pubchi_nonces $priv granted"
       else
-        bad "pubchi_nonces $priv missing ('${r:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+        bad "pubchi_nonces $priv missing ('${r:-error}')$(err_suffix)"
       fi
     done
+    if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.pubchi_nonces','UPDATE')")" && [ "$r" = "f" ]; then
+      ok "pubchi_nonces UPDATE not granted"
+    else
+      bad "pubchi_nonces UPDATE granted or unknown ('${r:-error}')$(err_suffix)"
+    fi
 
     for priv in SELECT INSERT UPDATE; do
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.pubchi_budget_day','$priv')")" && [ "$r" = "t" ]; then
         ok "pubchi_budget_day $priv granted"
       else
-        bad "pubchi_budget_day $priv missing ('${r:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+        bad "pubchi_budget_day $priv missing ('${r:-error}')$(err_suffix)"
       fi
     done
+    if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.pubchi_budget_day','DELETE')")" && [ "$r" = "f" ]; then
+      ok "pubchi_budget_day DELETE not granted"
+    else
+      bad "pubchi_budget_day DELETE granted or unknown ('${r:-error}')$(err_suffix)"
+    fi
 
     # token_usage is least-privilege INSERT-only for pubchi_runtime (budget.ts only INSERTs).
     if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.token_usage','INSERT')")" && [ "$r" = "t" ]; then
       ok "token_usage INSERT granted"
     else
-      bad "token_usage INSERT missing ('${r:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "token_usage INSERT missing ('${r:-error}')$(err_suffix)"
     fi
+    for priv in SELECT UPDATE DELETE; do
+      if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.token_usage','$priv')")" && [ "$r" = "f" ]; then
+        ok "token_usage $priv not granted"
+      else
+        bad "token_usage $priv granted or unknown ('${r:-error}')$(err_suffix)"
+      fi
+    done
 
     for t in switches kill_switch pubchi_migrations; do
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.$t','SELECT')")" && [ "$r" = "t" ]; then
         ok "$t SELECT granted"
       else
-        bad "$t SELECT missing ('${r:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+        bad "$t SELECT missing ('${r:-error}')$(err_suffix)"
       fi
     done
 
     for seq in public.scout_queries_id_seq public.token_usage_id_seq; do
-      if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_sequence_privilege(current_user,'$seq','USAGE')")" && [ "$r" = "t" ]; then
-        ok "sequence $seq USAGE granted"
-      else
-        bad "sequence $seq USAGE missing ('${r:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
-      fi
+      for priv in USAGE SELECT; do
+        if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_sequence_privilege(current_user,'$seq','$priv')")" && [ "$r" = "t" ]; then
+          ok "sequence $seq $priv granted"
+        else
+          bad "sequence $seq $priv missing ('${r:-error}')$(err_suffix)"
+        fi
+      done
     done
 
     for t in posts drafts publish_requests work_queue knowledge_chunks; do
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select to_regclass('public.$t') is null")" && [ "$r" = "t" ]; then
         ok "pubchi db has no Jeb table $t"
       else
-        bad "pubchi db contains Jeb table $t or unreadable ('${r:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+        bad "pubchi db contains Jeb table $t or unreadable ('${r:-error}')$(err_suffix)"
       fi
     done
 
     if c="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_schema_privilege(current_user,'public','CREATE')")" && [ "$c" = "f" ]; then
       ok "runtime has no CREATE on schema public"
     else
-      bad "runtime has CREATE on schema public or unknown ('${c:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "runtime has CREATE on schema public or unknown ('${c:-error}')$(err_suffix)"
+    fi
+
+    if tmp="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_database_privilege(current_user,current_database(),'TEMP')")" && [ "$tmp" = "f" ]; then
+      ok "runtime has no TEMP on database"
+    else
+      bad "runtime has TEMP on database or unknown ('${tmp:-error}')$(err_suffix)"
     fi
   else
     skip "pubchi database (psql not installed)"
@@ -367,19 +406,19 @@ if [ -n "${PUBCHI_MIGRATOR_DATABASE_URL:-}" ]; then
     if su="$(psqlq "$PUBCHI_MIGRATOR_DATABASE_URL" "select rolsuper from pg_roles where rolname=current_user")" && [ "$su" = "f" ]; then
       ok "pubchi migrator role is not superuser"
     else
-      bad "pubchi migrator superuser flag '${su:-error}'${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "pubchi migrator superuser flag '${su:-error}'$(err_suffix)"
     fi
 
     if own="$(psqlq "$PUBCHI_MIGRATOR_DATABASE_URL" "select pg_get_userbyid(datdba)=current_user from pg_database where datname=current_database()")" && [ "$own" = "t" ]; then
       ok "pubchi migrator owns its database"
     else
-      bad "pubchi migrator does not own the database ('${own:-error}')${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "pubchi migrator does not own the database ('${own:-error}')$(err_suffix)"
     fi
 
     if mh="$(psqlq "$PUBCHI_MIGRATOR_DATABASE_URL" "select coalesce(max(version),0) from public.pubchi_migrations")" && [ "$mh" = "$expected_pubchi_head" ]; then
       ok "pubchi migrator sees ledger head $mh"
     else
-      bad "pubchi migrator ledger head '${mh:-error}' expected $expected_pubchi_head${PSQL_LAST_ERR:+ ($PSQL_LAST_ERR)}"
+      bad "pubchi migrator ledger head '${mh:-error}' expected $expected_pubchi_head$(err_suffix)"
     fi
   else
     skip "pubchi migrator database (psql not installed)"

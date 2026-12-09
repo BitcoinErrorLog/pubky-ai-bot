@@ -43,6 +43,12 @@ export const DEFAULT_PROBE_CASES = [
 ] as const;
 
 export const C6_DRAFT_DEADLINE_MS = 30_000;
+export const PROBE_FETCH_TIMEOUT_MS = 45_000;
+
+export type RoutingCheck = {
+  fallbackDelta: number;
+  lastAnsweredRole: string | null;
+};
 
 export type ProbeCaseResult = {
   id: string;
@@ -56,6 +62,7 @@ export type ProbeCaseResult = {
   section: string | null;
   draft_kind: string | null;
   draft_chars: number | null;
+  fallback_delta?: number | null;
   evidence_count: number | null;
   citations_count: number | null;
   sources_count: number | null;
@@ -91,6 +98,7 @@ export function evaluateProbeCase(
   status: number,
   latencyMs: number,
   payload: Record<string, unknown>,
+  routingCheck?: RoutingCheck,
 ): ProbeCaseResult {
   const draft =
     payload.draft_post && typeof payload.draft_post === "object"
@@ -140,11 +148,16 @@ export function evaluateProbeCase(
           draftChars <= 0
         ) {
           failureReason = "expected section=draft_post with draft_post.kind (short|long) and non-empty content";
+        } else if (
+          routingCheck &&
+          (routingCheck.fallbackDelta > 0 || routingCheck.lastAnsweredRole === "fallback")
+        ) {
+          failureReason = `c6-draft must use primaryOnly without fallback (fallbackDelta=${routingCheck.fallbackDelta}, lastAnsweredRole=${routingCheck.lastAnsweredRole ?? "null"})`;
         }
         break;
       case "web":
-        if (payload.basis !== "web" && !hasCitationKind("web") && (!sources || sources.length === 0)) {
-          failureReason = "expected web basis, web citation, or non-empty sources";
+        if (payload.basis !== "web" && !hasCitationKind("web")) {
+          failureReason = "expected basis=web or >=1 web citation";
         }
         break;
       case "rank-users":
@@ -173,6 +186,7 @@ export function evaluateProbeCase(
     section,
     draft_kind: draftKind,
     draft_chars: draftChars,
+    ...(routingCheck ? { fallback_delta: routingCheck.fallbackDelta } : {}),
     evidence_count: evidence ? evidence.length : null,
     citations_count: citations ? citations.length : null,
     sources_count: sources ? sources.length : null,
@@ -226,6 +240,25 @@ function loadOwnerSeed(identityFile: string, mnemonicFile: string): { seed: Uint
   return { seed: new Uint8Array(bip39.mnemonicToSeedSync(mnemonic).subarray(0, 32)), declaredPubky: declared };
 }
 
+async function fetchHealthRouting(api: string): Promise<{ fallbackCount: number; lastAnsweredRole: string | null } | null> {
+  try {
+    const res = await fetch(`${api}/healthz`, {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as Record<string, unknown>;
+    const mr = body.model_routing && typeof body.model_routing === "object" ? (body.model_routing as Record<string, unknown>) : null;
+    if (!mr || typeof mr.fallbackCount !== "number") return null;
+    return {
+      fallbackCount: mr.fallbackCount,
+      lastAnsweredRole: typeof mr.lastAnsweredRole === "string" ? mr.lastAnsweredRole : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function ask(
   api: string,
   owner: string,
@@ -256,6 +289,7 @@ async function ask(
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({ request, body }),
+    signal: AbortSignal.timeout(PROBE_FETCH_TIMEOUT_MS),
   });
   const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   return { status: response.status, payload, latency_ms: Math.round(performance.now() - started) };
@@ -314,8 +348,17 @@ async function main(): Promise<void> {
       });
       continue;
     }
+    const beforeRouting = id === "c6-draft" ? await fetchHealthRouting(api) : null;
     const res = await ask(api, owner, bot, keyGeneration, seed, spec.body);
-    results.push(evaluateProbeCase(id, res.status, res.latency_ms, res.payload));
+    const afterRouting = id === "c6-draft" ? await fetchHealthRouting(api) : null;
+    const routingCheck =
+      beforeRouting && afterRouting
+        ? {
+            fallbackDelta: Math.max(0, afterRouting.fallbackCount - beforeRouting.fallbackCount),
+            lastAnsweredRole: afterRouting.lastAnsweredRole,
+          }
+        : undefined;
+    results.push(evaluateProbeCase(id, res.status, res.latency_ms, res.payload, routingCheck));
   }
 
   const report = {

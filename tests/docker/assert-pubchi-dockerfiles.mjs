@@ -126,17 +126,22 @@ function assertDedicatedDockerfile(text, expectedRole, label) {
 }
 
 function assertSkipsOnnxCuda(instructions, label) {
-  const hasSkipEnv = instructions.some(
-    (i) => i.op === "ENV" && /\bONNXRUNTIME_NODE_INSTALL_CUDA=skip\b/.test(i.rest),
-  );
-  const npmCiRuns = instructions.filter((i) => i.op === "RUN" && /\bnpm\s+ci\b/.test(i.rest));
-  assert(npmCiRuns.length >= 1, `${label}: expected RUN npm ci`);
-  for (const run of npmCiRuns) {
-    assert(
-      hasSkipEnv || /\bONNXRUNTIME_NODE_INSTALL_CUDA=skip\b/.test(run.rest),
-      `${label}: RUN npm ci must set ONNXRUNTIME_NODE_INSTALL_CUDA=skip so Linux x64 builds do not fail on the dead CUDA tarball`,
-    );
+  let stageHasSkipEnv = false;
+  let npmCiCount = 0;
+  for (const inst of instructions) {
+    if (inst.op === "FROM") {
+      stageHasSkipEnv = false;
+    } else if (inst.op === "ENV" && /\bONNXRUNTIME_NODE_INSTALL_CUDA=skip\b/.test(inst.rest)) {
+      stageHasSkipEnv = true;
+    } else if (inst.op === "RUN" && /\bnpm\s+ci\b/.test(inst.rest)) {
+      npmCiCount += 1;
+      assert(
+        stageHasSkipEnv || /\bONNXRUNTIME_NODE_INSTALL_CUDA=skip\b/.test(inst.rest),
+        `${label}: RUN npm ci must set ONNXRUNTIME_NODE_INSTALL_CUDA=skip in the same build stage so Linux x64 builds do not fail on the dead CUDA tarball`,
+      );
+    }
   }
+  assert(npmCiCount >= 1, `${label}: expected RUN npm ci`);
 }
 
 function negativeMissingCopyFails() {
@@ -203,6 +208,18 @@ CMD ["--role", "pubchi"]
     failed = true;
   }
   assert(failed, "negative test: Dockerfile missing ONNXRUNTIME_NODE_INSTALL_CUDA=skip must be rejected");
+
+  const wrongStage = bad.replace(
+    "USER jeb",
+    "ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip\nUSER jeb",
+  );
+  let wrongStageFailed = false;
+  try {
+    assertDedicatedDockerfile(wrongStage, "pubchi", "negative-wrong-stage-cuda-skip");
+  } catch {
+    wrongStageFailed = true;
+  }
+  assert(wrongStageFailed, "negative test: ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip in a later stage must not satisfy build-stage npm ci");
 }
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
