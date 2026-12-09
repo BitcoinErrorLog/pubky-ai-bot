@@ -118,6 +118,7 @@ export interface PublishStore extends ArtifactTagWriter {
   deferForWriterEpoch(queue: "publish" | "artifact", id: number, attempts: number, backoffMs: number): Promise<void>;
   reserveWriteTarget(id: number, attempt: number, target: WriteTarget, previous?: WriteTarget): Promise<WriteTarget>;
   holdPublish(id: number, attempt: number, reason: string): Promise<void>;
+  countHeldPublishes(): Promise<number>;
   markPublishDone(id: number, result?: { attempt: number; replyUri: string }): Promise<void>;
   markPublishRetry(id: number, err: string, attempts: number): Promise<void>;
   markPublishFailed(id: number, err: string): Promise<void>;
@@ -227,14 +228,17 @@ export async function claimPublish(
        ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1
      ), updated AS (
        UPDATE publish_requests p
-       SET status = 'publishing', attempts = attempts + 1, updated_at = now()
+       SET status = 'publishing', attempts = attempts + 1, reserving_claims = reserving_claims + 1, updated_at = now()
        WHERE p.id = (SELECT id FROM candidate)
        RETURNING p.id, p.mention_key, p.parent_uri, p.content, p.evidence_id, p.attempts,
          p.fail_first_attempt, p.scrubbed, p.replace_post_id, p.standalone, p.post_kind,
-         p.attachments, p.collection_id, p.approved_by, p.categories, p.write_target, p.recovery_action, (p.attempts > $1) AS reconcile_only
+         p.attachments, p.collection_id, p.approved_by, p.categories, p.write_target, p.recovery_action, p.reserving_claims,
+         (p.attempts > $1) AS reconcile_only
      )
      SELECT updated.*,
-       NOT (updated.recovery_action IS NULL AND updated.attempts = 1 AND
+       -- A row without a target was never written if every claim on it reserved before its PUT.
+       -- A release without reservations advances attempts alone, so its claims keep the check on.
+       NOT (updated.recovery_action IS NULL AND updated.reserving_claims = updated.attempts AND
          EXISTS (SELECT 1 FROM handled_mentions h WHERE h.mention_key = updated.mention_key AND h.publisher_tracks_reply) AND
          NOT EXISTS (SELECT 1 FROM publish_requests prior WHERE prior.mention_key = updated.mention_key AND prior.id < updated.id)
        ) AS check_history,
@@ -309,6 +313,14 @@ export async function holdPublish(db: Queryable, id: number, attempt: number, re
   );
 }
 
+/** Requests waiting for an operator. They keep their queue slot, so the deadline fallback stays off. */
+export async function countHeldPublishes(db: Queryable): Promise<number> {
+  const r = await db.query(
+    "SELECT count(*)::int AS held FROM publish_requests WHERE status = 'retry' AND recovery_action = 'hold'",
+  );
+  return Number(r.rows[0]?.held ?? 0);
+}
+
 export async function markPublishDone(db: Queryable, id: number, result?: { attempt: number; replyUri: string }): Promise<void> {
   if (result) {
     // Only the current claim may acknowledge its mention. Both changes commit together.
@@ -341,8 +353,10 @@ export async function deferForWriterEpoch(
   db: Queryable, queue: "publish" | "artifact", id: number, attempts: number, backoffMs: number,
 ): Promise<void> {
   const table = queue === "publish" ? "publish_requests" : "artifact_tags";
+  // Return the deferred claim on both counters. Their difference, the claims of an older release, is kept.
+  const claims = queue === "publish" ? ", reserving_claims = reserving_claims - 1" : "";
   await db.query(
-    `UPDATE ${table} SET status = 'retry', attempts = attempts - 1, last_error = 'waiting for writer epoch',
+    `UPDATE ${table} SET status = 'retry', attempts = attempts - 1${claims}, last_error = 'waiting for writer epoch',
        next_attempt_at = now() + ($3::text || ' milliseconds')::interval, updated_at = now()
      WHERE id = $1 AND status = 'publishing' AND attempts = $2 AND attempts > 0`,
     [id, attempts, backoffMs],

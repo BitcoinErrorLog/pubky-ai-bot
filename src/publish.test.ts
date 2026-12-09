@@ -457,7 +457,7 @@ describe("publisher waits for a confirmed writer epoch", () => {
       expect(posts).toHaveBeenCalledTimes(1);
       expect(tags).toHaveBeenCalledTimes(1);
       expect(artifacts).toHaveBeenCalledTimes(1);
-      expect(await health()).toMatchObject({ publisher_auth: "ok", writer_epoch: "confirmed" });
+      expect(await health()).toMatchObject({ publisher_auth: "ok", writer_epoch: "confirmed", held_publishes: expect.any(Number) });
     } finally {
       if (stop) await stop(); else await store.close();
       warning.mockRestore();

@@ -116,6 +116,57 @@ describe("Social v1 post publishing", () => {
     }
   });
 
+  it("skips the history scan on retries unless an older release claimed the request", async () => {
+    const store = new Store(process.env.DATABASE_URL!);
+    const home = new Home();
+    const config = { disabledEnv: false } as Config;
+    const parent = buildUri(author, "post", buildPost(author, { content: "Retry without a scan" }).id);
+    const mixed = buildUri(author, "post", buildPost(author, { content: "Claimed by an older release" }).id);
+    const queue = async (key: string, failFirstAttempt = false) => {
+      await store.claim(key, author, owner, key);
+      await store.pool.query("UPDATE handled_mentions SET publisher_tracks_reply=true WHERE mention_key=$1", [key]);
+      await store.insertPublishRequest({ mentionKey: key, parentUri: key, content: "Reply", evidenceId: null, failFirstAttempt });
+    };
+    try {
+      await store.migrate();
+      await store.pool.query("UPDATE publish_requests SET status = 'failed' WHERE status IN ('queued', 'retry', 'publishing')");
+      await queue(parent, true);
+      const history = vi.spyOn(home, "listPosts");
+      // A writer-epoch deferral returns its claim, so the next one still counts as the first.
+      const deferred = (await store.claimPublish(3))!;
+      await store.deferForWriterEpoch("publish", deferred.id, deferred.attempts, 0);
+      const first = (await store.claimPublish(3))!;
+      expect(first).toMatchObject({ id: deferred.id, attempts: 1, check_history: false });
+      // The first attempt fails before it reserves a target, so nothing reached the homeserver.
+      await expect(publishOne(store, home, config, first)).rejects.toThrow("fail_first_attempt");
+      await store.markPublishRetry(first.id, "fail_first_attempt", first.attempts);
+      await store.pool.query("UPDATE publish_requests SET next_attempt_at = now() WHERE id = $1", [first.id]);
+      const retry = (await store.claimPublish(3))!;
+      expect(retry).toMatchObject({ id: first.id, attempts: 2, write_target: null, check_history: false });
+      await publishOne(store, home, config, retry);
+      expect(history).not.toHaveBeenCalled();
+      expect(home.writes).toHaveLength(1);
+      expect((await store.get(parent))?.status).toBe("published");
+
+      // A release without reservations advances attempts alone and may have written already.
+      await queue(mixed);
+      await store.pool.query("UPDATE publish_requests SET status = 'retry', attempts = 1 WHERE mention_key = $1", [mixed]);
+      const reclaimed = (await store.claimPublish(3))!;
+      expect(reclaimed).toMatchObject({ mention_key: mixed, attempts: 2, write_target: null, check_history: true });
+      // Its reply is already on the homeserver, and only the scan can find it.
+      const earlier: PostWrite = { type: "reply", parent: mixed, content: "Reply" };
+      await writePrepared(home, earlier, await prepareWrite(home, earlier, "v1"));
+      await publishOne(store, home, config, reclaimed);
+      expect(history).toHaveBeenCalledTimes(1);
+      expect(home.writes).toHaveLength(2);
+      expect((await store.get(mixed))?.status).toBe("published");
+    } finally {
+      await store.pool.query("DELETE FROM publish_requests WHERE mention_key = ANY($1)", [[parent, mixed]]);
+      await store.pool.query("DELETE FROM handled_mentions WHERE mention_key = ANY($1)", [[parent, mixed]]);
+      await store.close();
+    }
+  });
+
   it("confirms an interrupted old-epoch write only when its migrated copy matches", async () => {
     const home = new Home();
     home.epoch = "v0";
@@ -229,7 +280,9 @@ describe("Social v1 post publishing", () => {
       const first = (await store.claimPublish(1))!;
       expect(first.check_history).toBe(true);
       await expect(store.reopenMentionForReplace(parent, author, owner, parent)).rejects.toThrow("in flight");
+      const heldBefore = await store.countHeldPublishes();
       await store.holdPublish(first.id, first.attempts, "legacy reply needs migration");
+      expect(await store.countHeldPublishes()).toBe(heldBefore + 1);
       await store.failExhaustedPublishes(1);
       expect(await store.claimPublish(1)).toBeNull();
       expect(await store.hasActivePublish(parent)).toBe(true);
@@ -237,6 +290,7 @@ describe("Social v1 post publishing", () => {
       await expect(store.reopenMentionForReplace(parent, author, owner, parent)).rejects.toThrow("reconciliation");
       await store.pool.query("UPDATE publish_requests SET recovery_action='resume', attempts=0 WHERE id=$1", [first.id]);
       await store.pool.query("UPDATE handled_mentions SET publisher_tracks_reply=true WHERE mention_key=$1", [parent]);
+      expect(await store.countHeldPublishes()).toBe(heldBefore);
       const resumed = (await store.claimPublish(1))!;
       expect(resumed.check_history).toBe(true);
       expect(resumed.resume_migration).toBe(true);
@@ -251,6 +305,27 @@ describe("Social v1 post publishing", () => {
       expect((await store.get(parent))?.status).toBe("processing");
     } finally {
       await store.pool.query("DELETE FROM publish_requests WHERE mention_key=$1", [parent]);
+      await store.pool.query("DELETE FROM handled_mentions WHERE mention_key=$1", [parent]);
+      await store.close();
+    }
+  });
+
+  it("refuses to replace a mention that has no recorded bot identity", async () => {
+    const store = new Store(process.env.DATABASE_URL!);
+    const parent = buildUri(author, "post", buildPost(author, { content: "No identity" }).id);
+    try {
+      await store.migrate();
+      await store.pool.query(
+        "INSERT INTO handled_mentions (mention_key, status, author, bot_id) VALUES ($1, 'published', $2, NULL)",
+        [parent, author],
+      );
+      await expect(store.reopenMentionForReplace(parent, author, owner, parent))
+        .rejects.toThrow("without a recorded Jeb identity");
+      await store.pool.query("UPDATE handled_mentions SET bot_id = $2 WHERE mention_key = $1", [parent, author]);
+      await expect(store.reopenMentionForReplace(parent, author, owner, parent))
+        .rejects.toThrow("historical Jeb identity");
+      expect((await store.get(parent))?.status).toBe("published");
+    } finally {
       await store.pool.query("DELETE FROM handled_mentions WHERE mention_key=$1", [parent]);
       await store.close();
     }

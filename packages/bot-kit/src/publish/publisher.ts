@@ -819,9 +819,11 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
   let tickInFlight: Promise<void> | null = null;
   const health =
     cfg.port && Number.isFinite(cfg.port)
-      ? deps.listenHealth(cfg.port + 2, () => Date.now(), cfg.bind, () => ({
+      ? deps.listenHealth(cfg.port + 2, () => Date.now(), cfg.bind, async () => ({
           publisher_auth: authFailed ? "failed" : "ok",
           writer_epoch: epochPaused ? "paused" : nextEpochProbeAt ? "confirmed" : "checking",
+          // Held requests wait for an operator and get no fallback reply. Null means the count failed.
+          held_publishes: await store.countHeldPublishes().catch(() => null),
         }))
       : null;
   // The publish process is the only one that holds secret env, so it alone

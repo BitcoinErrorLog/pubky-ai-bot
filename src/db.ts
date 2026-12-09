@@ -48,6 +48,7 @@ import {
   claimPendingTags as claimPendingTagsSql,
   claimPublish as claimPublishSql,
   holdPublish as holdPublishSql,
+  countHeldPublishes as countHeldPublishesSql,
   clearFailFirst as clearFailFirstSql,
   failExhaustedArtifactTags as failExhaustedArtifactTagsSql,
   failExhaustedPublishes as failExhaustedPublishesSql,
@@ -231,7 +232,16 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
          RETURNING mention_key`,
         [mentionKey, author, botId, sourceUri ?? null],
       );
-      if (r.rowCount === 0) throw new Error("refusing to replace a mention handled by a historical Jeb identity");
+      if (r.rowCount === 0) {
+        const existing = await client.query<{ bot_id: string | null }>(
+          "SELECT bot_id FROM handled_mentions WHERE mention_key = $1",
+          [mentionKey],
+        );
+        // A row without an identity stays published, and the publisher would drop its replacement.
+        throw new Error(existing.rows[0]?.bot_id
+          ? "refusing to replace a mention handled by a historical Jeb identity"
+          : "refusing to replace a mention without a recorded Jeb identity");
+      }
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK");
@@ -654,6 +664,10 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
 
   async holdPublish(id: number, attempt: number, reason: string): Promise<void> {
     await holdPublishSql(this.ingestDb(), id, attempt, reason);
+  }
+
+  async countHeldPublishes(): Promise<number> {
+    return countHeldPublishesSql(this.ingestDb());
   }
 
   async markPublishDone(id: number, result?: { attempt: number; replyUri: string }): Promise<void> {

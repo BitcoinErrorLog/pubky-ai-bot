@@ -35,6 +35,7 @@ services:
     environment:
       DATABASE_URL: postgres://jeb:${POSTGRES_PASSWORD}@postgres:5432/jeb
       JEB_NEXUS_URL: ${JEB_NEXUS_URL:-https://nexus.staging.pubky.app}
+      JEB_WRITER_EPOCH: ${JEB_WRITER_EPOCH:-v0}
       JEB_BOT_PK: ${JEB_BOT_PK:?set JEB_BOT_PK}
       JEB_POLL_MS: ${JEB_POLL_MS:-3000}
       JEB_BIND: ${JEB_BIND:-127.0.0.1}
@@ -53,6 +54,7 @@ services:
     environment:
       DATABASE_URL: postgres://jeb:${POSTGRES_PASSWORD}@postgres:5432/jeb
       JEB_NEXUS_URL: ${JEB_NEXUS_URL:-https://nexus.staging.pubky.app}
+      JEB_WRITER_EPOCH: ${JEB_WRITER_EPOCH:-v0}
       JEB_BOT_PK: ${JEB_BOT_PK:?set JEB_BOT_PK}
       JEB_MODEL: ${JEB_MODEL:-gpt-4o-mini}
       JEB_MODEL_API_KEY: ${JEB_MODEL_API_KEY:-}
@@ -77,6 +79,8 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgres://jeb:${POSTGRES_PASSWORD}@postgres:5432/jeb
+      JEB_NEXUS_URL: ${JEB_NEXUS_URL:-https://nexus.staging.pubky.app}
+      JEB_WRITER_EPOCH: ${JEB_WRITER_EPOCH:-v0}
       JEB_HOMESERVER: ${JEB_HOMESERVER:-}
       JEB_SIGNUP_TOKEN: ${JEB_SIGNUP_TOKEN:-}
       JEB_TESTNET: ${JEB_TESTNET:-0}
