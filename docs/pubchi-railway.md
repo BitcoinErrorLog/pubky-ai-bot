@@ -156,9 +156,12 @@ Pubchi manifest. The `pubchi_runtime` role should have
 `CONNECT` on that database, `USAGE` on schema `public`, `SELECT` on
 `pubchi_migrations`, `switches`, and `kill_switch`, and only the minimum
 `SELECT`/`INSERT`/`UPDATE`/`DELETE` privileges on `pubchi_nonces`,
-`pubchi_budget_day`, and `token_usage`. It also needs `SELECT` and `INSERT`
-on `scout_queries` (NLQ daily budget counts plus ScoutClient audit inserts;
-the runtime never `UPDATE`s or `DELETE`s that table). It should have no
+`pubchi_budget_day`, and `token_usage`. It also needs `SELECT`, `INSERT` and
+`DELETE` on `scout_queries` (NLQ daily budget counts, ScoutClient audit
+inserts, and the budget reservation path in
+`packages/bot-kit/src/scout/budget.ts`, which deletes its own reserved row;
+without `DELETE`, `rank_users` and thread-summary asks fail with 503). The
+runtime never `UPDATE`s that table. It should have no
 privileges on publisher tables such as `posts`, `drafts`, `publish_requests`,
 or `work_queue`.
 

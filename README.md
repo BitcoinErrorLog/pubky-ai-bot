@@ -155,6 +155,8 @@ The adapter starts `--role ingest|reason|publish` child processes from `dist/mai
 
 Pubchi Railway services must use `Dockerfile.pubchi` and `Dockerfile.pubchi-migrate` via IaC `dockerfilePath` (Railway does not expose Docker `--target` for new services). See `docs/pubchi-docker.md`.
 
+Operations handoff (current hosting footprint, variable manifest, secret re-issue checklist, migration plan, and the read-only preflight and probe scripts): `docs/ops/infra-handoff.md`, `docs/ops/railway-footprint.md`, `docs/ops/env-manifest.md`, `docs/ops/secret-reissue-checklist.md`, `scripts/ops/preflight-handoff.sh`, `scripts/ops/pubchi-probe.ts`.
+
 Base image is `node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0` in Jeb and Pubchi Dockerfiles.
 
 **Image build is UNVERIFIED** — Docker daemon was unavailable on this machine.
