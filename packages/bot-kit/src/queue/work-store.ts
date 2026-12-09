@@ -5,6 +5,7 @@ export type { MentionStatus };
 export type WorkItem = {
   id: number;
   mention_key: string;
+  source_uri?: string | null;
   author: string;
   kind: string;
   payload: unknown;
@@ -52,6 +53,7 @@ export async function claimWork(db: Queryable, personaId?: string): Promise<Work
          FOR UPDATE SKIP LOCKED LIMIT 1
        )
        RETURNING id, mention_key, author, kind, payload, attempts,
+                 (SELECT source_uri FROM handled_mentions h WHERE h.mention_key = work_queue.mention_key) AS source_uri,
                  persona_id, persona_version, persona_manifest_hash, target_bot_pk`,
     [personaId ?? null],
   );
@@ -60,6 +62,7 @@ export async function claimWork(db: Queryable, personaId?: string): Promise<Work
   return {
     id: Number(row.id),
     mention_key: row.mention_key as string,
+    source_uri: row.source_uri as string | null,
     author: row.author as string,
     kind: row.kind as string,
     payload: row.payload,

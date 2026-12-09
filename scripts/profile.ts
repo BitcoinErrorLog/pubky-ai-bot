@@ -1,7 +1,7 @@
 #!/usr/bin/env npx tsx
 /**
  * Operator tool: publish Jeb's transparent bot profile
- * (/pub/pubky.app/profile.json) under the bot key. Run once, or on change.
+ * under the bot key in its configured writer epoch.
  *
  *   npm run profile:publish            # PUT via the SDK
  *   npm run profile:publish -- --dry-run   # print the JSON, no network, no key needed
@@ -14,25 +14,25 @@
  * JEB_PROFILE_BIO / JEB_PROFILE_STATUS. Key loading is src/keys.ts.
  * Refuses under JEB_CONTRACT_MODE=1 and under the replies/global kill switches.
  *
- * --image-uri <pubky://bot/pub/pubky.app/files/ID>: reuse an already-uploaded avatar.
- * --image <path>: PNG/JPEG/WebP ≤ 1 MiB. PUT raw bytes (session.storage.putBytes,
- * no content-type header) at the blob path, PUT file JSON whose src is the
- * blob URI, then set profile.image to the file URI — same order as pubky-app.
+ * --image-uri <uri> reuses a public file owned by the bot.
+ * --image <path> accepts an image up to 1 MiB. v0 writes a blob and file descriptor.
+ * v1 writes the image bytes once at a content-addressed public file URI.
  */
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { decodeObject, encodeObject } from "pubky-social-specs";
 import { Store } from "../src/db.js";
-import { openTransport, publicBotPk } from "../src/homeserver.js";
+import { getWriterEpoch, openTransport, publicBotPk } from "../src/homeserver.js";
 import { secretFromEnv } from "../src/keys.js";
 import {
   assertProfilePublishAllowed,
   buildBotProfile,
-  planAvatarUpload,
+  MAX_AVATAR_BYTES,
   resolveHowIWorkPostUri,
 } from "../src/profile.js";
 import { loadRuntimePersona } from "../src/personas/runtime.js";
-import { assertUploadBytesClean } from "../src/upload.js";
-import { parseKeptAttachment } from "../src/post.js";
+import { assertUploadBytesClean, describeMedia, ownMediaReference, planMediaUpload, putMedia, type MediaUpload } from "../src/upload.js";
+import { configuredWriterEpoch } from "../src/bot-kit/publish/writer-epoch.js";
 import { assertOutboundClean } from "../src/outbound-gate.js";
 import { envSwitchOn } from "../src/switches.js";
 
@@ -78,16 +78,17 @@ async function main(): Promise<void> {
         : persona.snapshot.binding.identity.policy_url,
     requested: howIWorkRequested,
   });
-  const imageUri = flagValue("--image-uri", "an existing pubky://<bot>/pub/pubky.app/files/<id> URI");
+  const epoch = configuredWriterEpoch();
+  const imageUri = flagValue("--image-uri", "an existing public file URI under the bot key");
   if (imagePath && imageUri) throw new Error("use --image or --image-uri, not both");
-  const keptImage = imageUri ? parseKeptAttachment(imageUri, botPk) : null;
-  let avatar: ReturnType<typeof planAvatarUpload> | undefined;
+  const keptImage = imageUri ? ownMediaReference(imageUri, botPk) : null;
+  let avatar: MediaUpload | undefined;
   if (imagePath) {
     const bytes = new Uint8Array(await readFile(imagePath));
     // Text/unknown payloads are secret-scanned before any PUT under the bot
     // key (recognized binary image types are exempt).
     assertUploadBytesClean(bytes);
-    avatar = planAvatarUpload(botPk, bytes, path.basename(imagePath));
+    avatar = planMediaUpload(epoch, botPk, bytes, path.basename(imagePath), { maxBytes: MAX_AVATAR_BYTES, label: "avatar" });
   }
 
   const profile = buildBotProfile(
@@ -97,18 +98,14 @@ async function main(): Promise<void> {
       policyUrl,
     },
     { name: copy.name, bio: copy.bio, status: copy.status, image: avatar?.fileUrl ?? keptImage },
+    epoch,
   );
   // Outbound gate: refuse to put secret-shaped text under the bot key,
   // even by hand. Rule ids only; the matched text is never printed.
   assertOutboundClean(JSON.stringify(profile.json));
 
   if (dryRun) {
-    if (avatar) {
-      process.stdout.write(`blob path: ${avatar.blobPath}\n`);
-      process.stdout.write(`blob uri: ${avatar.blobUrl}\n`);
-      process.stdout.write(`file path: ${avatar.filePath}\n`);
-      process.stdout.write(`file uri: ${avatar.fileUrl}\n`);
-    }
+    if (avatar) process.stdout.write(describeMedia(botPk, avatar));
     process.stdout.write(`${JSON.stringify(profile.json, null, 2)}\n`);
     return;
   }
@@ -133,9 +130,19 @@ async function main(): Promise<void> {
     signupToken: process.env.JEB_SIGNUP_TOKEN?.trim() || undefined,
     testnet: process.env.JEB_TESTNET === "1",
   });
+  if (await getWriterEpoch(transport) !== epoch) throw new Error("writer epoch changed before publishing profile");
+  if (epoch === "v1") {
+    // Preserve extensions and the migrated avatar when the operator only changes profile copy.
+    const current = await transport.getJson(profile.path);
+    const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+    const previous = decodeObject(profile.url, encode(current), "user");
+    const updated = decodeObject(profile.url, encode(profile.json), "user");
+    const bytes = encodeObject(profile.url, { ...previous, ...updated, image: updated.image ?? previous.image });
+    profile.json = JSON.parse(new TextDecoder().decode(bytes));
+    assertOutboundClean(JSON.stringify(profile.json));
+  }
   if (avatar) {
-    await transport.putBytes(avatar.blobPath, avatar.bytes);
-    await transport.putJson(avatar.filePath, avatar.fileJson);
+    await putMedia(transport, avatar);
     process.stdout.write(`file uri: ${avatar.fileUrl}\n`);
   }
   await transport.putJson(profile.path, profile.json);

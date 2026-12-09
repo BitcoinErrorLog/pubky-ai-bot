@@ -15,12 +15,14 @@ describe("rewritePubkyCitations", () => {
   it("rewrites mixed posts, profiles, bare ids, and leaves https alone", () => {
     const text = [
       `See pubky://${PK}/pub/pubky.app/posts/0000000000001`,
+      `and pubky://${PK2}/pub/social/v1/posts/00363DRJZP1EC`,
       `and pubky://${PK2}`,
       `plus ${PK}`,
       `and https://github.com/pubky/pubky-core`,
     ].join(" ");
     const out = rewritePubkyCitations(text, "https://pubky.app");
     expect(out).toContain(`https://pubky.app/post/${PK}/0000000000001`);
+    expect(out).toContain(`https://pubky.app/post/${PK2}/00363DRJZP1EC`);
     expect(out).toContain(`https://pubky.app/profile/${PK2}`);
     expect(out).toContain(`https://pubky.app/profile/${PK}`);
     expect(out).toContain("https://github.com/pubky/pubky-core");

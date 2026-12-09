@@ -1,9 +1,12 @@
+import { buildTag, buildUri } from "pubky-social-specs";
+import { getWriterEpoch } from "../publish/homeserver.js";
+import { isStorageNotFound, type WriterEpoch } from "../publish/writer-epoch.js";
 import { PubkySpecsBuilder } from "pubky-app-specs";
 import { log } from "../log.js";
 import type { Transport } from "../publish/homeserver.js";
 import { enqueuePostTag, proactiveBlocked, repliesBlocked, type PublishGateConfig } from "../publish/publisher.js";
 import { StoppingError } from "../shutdown.js";
-import { parsePostUri } from "../types.js";
+import { parsePostUri, postIdentityKey } from "../types.js";
 import { AUTO_ARTIFACT_APPROVER, filterOpenTags, isValidOpenTagLabel, rejectOpenTagReason } from "./policy.js";
 import type { TagStore } from "./tag-store.js";
 
@@ -61,7 +64,7 @@ export async function putReplyTags(
   if (author.toLowerCase() !== transport.botPk.toLowerCase()) {
     throw new Error("refusing to tag a post not authored by the bot key");
   }
-  const specs = new PubkySpecsBuilder(transport.botPk);
+  const epoch = await getWriterEpoch(transport);
   const uris: string[] = [];
   const seen = new Set<string>();
   for (const label of labels) {
@@ -72,10 +75,10 @@ export async function putReplyTags(
     if (opts?.vocab && opts.vocab.length > 0 && !(opts.vocab as readonly string[]).includes(label)) {
       throw new Error(`tag label not in vocabulary: ${JSON.stringify(label)}`);
     }
-    const { tag, meta } = specs.createTag(replyUri, label);
+    const tag = artifactTagObject(transport.botPk, replyUri, label, opts?.vocab, epoch);
     if (opts?.stopping?.()) throw new StoppingError();
-    await transport.putJson(meta.path, tag.toJson());
-    uris.push(meta.url);
+    await transport.putJson(tag.path, tag.json);
+    uris.push(tag.url);
   }
   return uris;
 }
@@ -85,9 +88,15 @@ export function artifactTagObject(
   postUri: string,
   label: string,
   _vocab?: readonly string[],
+  epoch: WriterEpoch = "v0",
 ): { path: string; url: string; json: unknown } {
-  parsePostUri(postUri);
+  const { author, postId } = parsePostUri(postUri);
   if (!isValidOpenTagLabel(label)) throw new Error(`invalid tag label: ${JSON.stringify(label)}`);
+  if (epoch === "v1") {
+    // The migrator rewrites post targets to their stable v1 reference before hashing the tag id.
+    const tag = buildTag(botPk, buildUri(author, "post", postId), label);
+    return { path: tag.path, url: tag.url, json: JSON.parse(new TextDecoder().decode(tag.body)) };
+  }
   const specs = new PubkySpecsBuilder(botPk);
   const { tag, meta } = specs.createTag(postUri, label);
   return { path: meta.path, url: meta.url, json: tag.toJson() };
@@ -99,7 +108,8 @@ export async function putArtifactTag(
   label: string,
   vocab?: readonly string[],
 ): Promise<string> {
-  const built = artifactTagObject(transport.botPk, postUri, label, vocab);
+  const epoch = await getWriterEpoch(transport);
+  const built = artifactTagObject(transport.botPk, postUri, label, vocab, epoch);
   await transport.putJson(built.path, built.json);
   return built.url;
 }
@@ -110,8 +120,22 @@ export async function deleteArtifactTag(
   label: string,
   vocab?: readonly string[],
 ): Promise<string> {
-  const built = artifactTagObject(transport.botPk, postUri, label, vocab);
-  await transport.deleteJson(built.path);
+  const epoch = await getWriterEpoch(transport);
+  const built = artifactTagObject(transport.botPk, postUri, label, vocab, epoch);
+  // A migrated tag can still have its original v0 file; either spelling of the target
+  // was legal before migration. Remove those copies before the indexed v1 file.
+  const paths = new Set<string>();
+  if (epoch === "v1") {
+    const { author, postId } = parsePostUri(postUri);
+    for (const target of [postIdentityKey(postUri), buildUri(author, "post", postId)]) {
+      paths.add(artifactTagObject(transport.botPk, target, label, vocab, "v0").path);
+    }
+  }
+  paths.add(built.path);
+  for (const path of paths) {
+    try { await transport.deleteJson(path); }
+    catch (error) { if (!isStorageNotFound(error)) throw error; }
+  }
   return built.path;
 }
 

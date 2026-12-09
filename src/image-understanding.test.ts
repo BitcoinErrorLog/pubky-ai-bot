@@ -42,6 +42,21 @@ afterEach(async () => {
 });
 
 describe("image candidate extraction", () => {
+  it("maps a Social v1 file to the v1 CDN while retaining the post URI as provenance", () => {
+    const owner = "a5c5o4eocnk98c7u4fcayrduwgbu5kqy7qphcfs7trxqbcxcngko";
+    const uri = `pubky://${owner}/pub/social/v1/posts/00363DRJZP1EC`;
+    const filename = "7BKXG1FPF2D680NCPW5D82BAGM.png";
+    const attachment = `pubky://${owner}/pub/social/v1/files/${filename}`;
+    const candidates = candidatesFromPost({
+      uri, author: owner, name: "A", createdAt: 1, content: "",
+      attachments: [attachment, attachment.replace("/pub/", "/priv/"), attachment + "?q=1"],
+    }, "mention", cfg);
+    expect(candidates.map((image) => image.url.href)).toEqual([
+      `https://cdn.example/v1/static/files/${owner}/${filename}/main`,
+    ]);
+    expect(candidates[0]?.provenance.postUri).toBe(uri);
+  });
+
   it("resolves Pubky attachments and article attachment slots through the public CDN path", () => {
     const out = candidatesFromPost({
       uri: POST, createdAt: 1, author: AUTHOR, name: "u", kind: "long",

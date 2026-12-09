@@ -1,6 +1,6 @@
 import { postAppUrl, profileAppUrl } from "../links.js";
 import type { Store } from "../db.js";
-import type { PostView } from "../types.js";
+import { parsePostUri, postIdentityKey, type PostView } from "../types.js";
 import { authorExcluded, listCorrectionsSinceSafe, listUnincludedFeedbackSinceSafe } from "./store.js";
 import type { WeeklyQueryable } from "./store.js";
 import { feedbackItemInWindow, isUnusableContent } from "./content.js";
@@ -34,7 +34,7 @@ export function primaryFeedbackKind(kinds: readonly FeedbackKind[]): FeedbackKin
 }
 
 export function sundayFeedbackUris(items: readonly FeedbackItem[]): Set<string> {
-  return new Set(items.filter((i) => i.kinds.length > 0).map((i) => i.post_uri));
+  return new Set(items.filter((i) => i.kinds.length > 0).map((i) => postIdentityKey(i.post_uri)));
 }
 
 export interface FeedbackArticle {
@@ -44,19 +44,13 @@ export interface FeedbackArticle {
 }
 
 function itemLine(item: FeedbackItem, appUrl: string, alsoKinds: FeedbackKind[] = []): string {
-  const { author, postId } = splitUri(item.post_uri);
+  const { author, postId } = parsePostUri(item.post_uri);
   const authorLink = profileAppUrl(author, appUrl);
   const postLink = postAppUrl(author, postId, appUrl);
   const also = alsoKinds.length
     ? ` *(also: ${alsoKinds.map((k) => KIND_ALSO_LABEL[k]).join(", ")})*`
     : "";
   return `- “${item.quote}” — [pk:${author.slice(0, 8)}](${authorLink}) · [post](${postLink})${also}`;
-}
-
-function splitUri(uri: string): { author: string; postId: string } {
-  const m = /^pubky:\/\/([a-z0-9]{52})\/pub\/pubky\.app\/posts\/([A-Za-z0-9._~-]+)$/i.exec(uri);
-  if (!m?.[1] || !m[2]) return { author: "a".repeat(52), postId: "0000000000000" };
-  return { author: m[1], postId: m[2] };
 }
 
 export function renderFeedbackArticle(opts: {
@@ -88,7 +82,7 @@ export function renderFeedbackArticle(opts: {
   if (opts.corrections.length > 0) {
     sections.push("## What Jeb changed this week", "");
     for (const c of opts.corrections) {
-      const { author, postId } = splitUri(c.reply_uri);
+      const { author, postId } = parsePostUri(c.reply_uri);
       sections.push(`- ${c.reason} ([reply](${postAppUrl(author, postId, opts.appUrl)}))`);
     }
     sections.push("");
@@ -130,7 +124,7 @@ export async function buildFeedbackArticle(
   },
 ): Promise<FeedbackArticle | null> {
   const fromDb = await listUnincludedFeedbackSinceSafe(db, opts.since, opts.until);
-  const seen = new Set(fromDb.map((i) => i.post_uri));
+  const seen = new Set(fromDb.map((i) => postIdentityKey(i.post_uri)));
   const items: FeedbackItem[] = [];
   const sinceMs = opts.since.getTime();
   const untilMs = opts.until.getTime();
@@ -141,10 +135,10 @@ export async function buildFeedbackArticle(
     if (feedbackItemInWindow(row, sinceMs, untilMs, opts.botPk)) items.push(row);
   }
   for (const extra of opts.extra ?? []) {
-    if (seen.has(extra.post_uri)) continue;
+    if (seen.has(postIdentityKey(extra.post_uri))) continue;
     if (await excluded(extra.author_pk)) continue;
     if (!feedbackItemInWindow(extra, sinceMs, untilMs, opts.botPk)) continue;
-    seen.add(extra.post_uri);
+    seen.add(postIdentityKey(extra.post_uri));
     items.push(extra);
   }
   const live = opts.fetchPost ? await refreshQuotedItems(items, opts.fetchPost) : items;

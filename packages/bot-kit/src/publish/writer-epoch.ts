@@ -1,0 +1,58 @@
+import { buildUri, decodeObject } from "pubky-social-specs";
+import { fetchJson } from "../http.js";
+
+export type WriterEpoch = "v0" | "v1";
+
+export function configuredWriterEpoch(value = process.env.JEB_WRITER_EPOCH): WriterEpoch {
+  if (value === undefined || value === "v0") return "v0";
+  if (value === "v1") return value;
+  throw new Error("JEB_WRITER_EPOCH must be v0 or v1");
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Only a storage HTTP response can establish absence. A failed name lookup cannot. */
+export function isStorageNotFound(error: unknown): boolean {
+  if (!record(error)) return false;
+  return error.status === 404 || (record(error.data) && error.data.statusCode === 404);
+}
+
+const PROFILE = "/pub/social/v1/profile.json";
+const FLAG = "/priv/social/v1/_migrated.json";
+// The completion flag format and transform revision of pubky-social-migrator 1.0.0-rc.2.
+const TRANSFORM_REV = 4;
+
+export async function resolveWriterEpoch(
+  transport: { botPk: string; getJson(path: string): Promise<unknown> },
+  expected = configuredWriterEpoch(),
+  nexusUrl = process.env.JEB_NEXUS_URL?.trim() || "https://nexus.staging.pubky.app",
+): Promise<WriterEpoch> {
+  let profilePresent = true;
+  try {
+    const profile = await transport.getJson(PROFILE);
+    decodeObject(buildUri(transport.botPk, "user"), new TextEncoder().encode(JSON.stringify(profile)), "user");
+  } catch (error) {
+    if (!isStorageNotFound(error)) throw error;
+    profilePresent = false;
+  }
+  if (profilePresent !== (expected === "v1")) throw new Error("Writer epoch disagrees with the public v1 profile");
+
+  if (expected === "v1") {
+    const flag = await transport.getJson(FLAG);
+    if (!record(flag) || flag.transform_rev !== TRANSFORM_REV || !Number.isSafeInteger(flag.migrated_at)
+      || Number(flag.migrated_at) <= 0 || !Array.isArray(flag.migrated) || !record(flag.skipped)) {
+      throw new Error("Missing or incompatible v1 migration completion flag");
+    }
+  }
+  const url = new URL(`/v1/user/${transport.botPk}`, nexusUrl);
+  const { status, body } = await fetchJson(url, 8_000);
+  // A first-time publisher may not have an indexed profile at all.
+  if (status === 404 && expected === "v0" && !profilePresent) return expected;
+  if (status !== 200 || !record(body) || !record(body.details)
+    || body.details.id !== transport.botPk || body.details.epoch !== expected || body.details.deleted === true) {
+    throw new Error(`Nexus has not confirmed the configured writer epoch (${expected}, HTTP ${status})`);
+  }
+  return expected;
+}

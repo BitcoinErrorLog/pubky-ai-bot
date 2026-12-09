@@ -1,16 +1,15 @@
 import { createHash } from "node:crypto";
 import type { Server } from "node:http";
 import { isValidTagLabel } from "../tags/suggest.js";
-import { parsePostUri } from "../types.js";
+import { parsePostUri, postIdentityKey } from "../types.js";
 import {
   existingReply,
   openTransport,
   publicBotPk,
-  publishCollection,
-  publishReply,
-  publishStandalone,
+  getWriterEpoch,
   type Transport,
 } from "./homeserver.js";
+import { prepareWrite, writePrepared, type PostWrite, type WriteTarget } from "./post-write.js";
 import { log, withMention } from "../log.js";
 import { classifyAuthFailure, isAuthError, PublisherAuthError } from "../security/auth-error.js";
 import { scanForSecrets, SECRET_DECLINE_REPLY } from "../security/secret-scrub.js";
@@ -24,7 +23,7 @@ import {
   type CollectionLayout,
   type StandalonePostKind,
 } from "./post.js";
-import { ARTIFACT_TAG_UNANSWERED_BACKOFF_MS, type PublishStore, type Queryable } from "./publish-store.js";
+import { ARTIFACT_TAG_UNANSWERED_BACKOFF_MS, getPublishRequestPostId, type PublishStore, type Queryable } from "./publish-store.js";
 import { requireValidPersistedPostId, reuseValidPersistedPostId } from "./persisted-post-id.js";
 import {
   autoArtifactSourceMention,
@@ -47,6 +46,7 @@ export type PublishGateConfig = {
 
 export type PublishLoopConfig = PublishGateConfig & {
   databaseUrl: string;
+  nexusUrl?: string;
   secretKeyHex?: string;
   homeserverPk?: string;
   signupToken?: string;
@@ -258,7 +258,7 @@ export async function enqueueStandalonePost(
     client: opts.client,
   });
   if (inserted) return { mentionKey, postId, inserted };
-  const persisted = await store.getPublishRequestPostId(mentionKey);
+  const persisted = opts.client ? await getPublishRequestPostId(opts.client, mentionKey) : await store.getPublishRequestPostId(mentionKey);
   return { mentionKey, postId: requireValidPersistedPostId(mentionKey, persisted), inserted };
 }
 
@@ -338,20 +338,28 @@ export async function revokePostTag(
   opts: { postUri: string; label: string; approvedBy: string },
   hooks: Pick<PublishHooks, "isArtifactTagLabel" | "deleteArtifactTag">,
 ): Promise<void> {
-  parsePostUri(opts.postUri);
+  const { author, postId } = parsePostUri(opts.postUri);
   const approvedBy = opts.approvedBy.trim();
   if (!approvedBy) throw new Error("approvedBy is required");
   if (!hooks.isArtifactTagLabel(opts.label)) {
     throw new Error(`invalid tag label: ${JSON.stringify(opts.label)}`);
   }
-  const row = await store.getArtifactTag(opts.postUri, opts.label);
-  if (!row) {
+  const targets = [
+    `pubky://${author}/pub/pubky.app/posts/${postId}`,
+    `pubky://${author}/pub/social/v1/posts/${postId}`,
+  ];
+  const approved: Array<{ id: number; target: string }> = [];
+  for (const target of targets) {
+    const row = await store.getArtifactTag(target, opts.label);
+    if (row && !approved.some((entry) => entry.id === row.id)) approved.push({ id: row.id, target });
+  }
+  if (!approved.length) {
     log.warn({ uri: opts.postUri, label: opts.label, by: approvedBy }, "artifact tag revoke refused: no approval row");
     throw new Error("no artifact tag approval row to revoke; apply the tag first, then revoke");
   }
-  await store.markArtifactTagRevoked(row.id);
-  const path = await hooks.deleteArtifactTag(transport, opts.postUri, opts.label);
-  log.info({ uri: opts.postUri, label: opts.label, path, by: approvedBy }, "artifact tag revoked");
+  for (const row of approved) await store.markArtifactTagRevoked(row.id);
+  for (const row of approved) await hooks.deleteArtifactTag(transport, row.target, opts.label);
+  log.info({ uri: opts.postUri, label: opts.label, by: approvedBy }, "artifact tag revoked");
 }
 
 /** Thrown when the replies/global kill switch blocks a tag pass; never counted as a tag attempt. */
@@ -464,7 +472,7 @@ export async function applyArtifactTagOne(
   }
   const autoSourceMention = autoArtifactSourceMention(approvedBy, row.post_uri);
   const answered = hooks.botRepliedTo && autoSourceMention
-    ? await hooks.botRepliedTo(autoSourceMention)
+    ? await hooks.botRepliedTo(postIdentityKey(autoSourceMention))
     : false;
   if (!answered && isAutoArtifactApprover(approvedBy)) {
     const createdAt = row.created_at instanceof Date ? row.created_at : new Date();
@@ -535,6 +543,8 @@ export async function publishOne(
   transport: Transport,
   cfg: PublishGateConfig,
   row: {
+    write_target?: WriteTarget | null;
+    reconcile_only?: boolean;
     id: number;
     mention_key: string;
     parent_uri: string;
@@ -655,8 +665,26 @@ export async function publishOne(
   }
   // A replace must PUT even though the old reply is still listed under this parent.
   // After a successful overwrite, retry still PUTs the same path (no new post id).
-  if (!standalone && !replaceId) {
-    const found = await existingReply(transport, row.parent_uri);
+  let renewed = false;
+  const withSession = async <T>(operation: () => Promise<T>): Promise<T> => {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isAuthError(error)) throw error;
+      if (renewed) throw new PublisherAuthError(String(error));
+      renewed = true;
+      try {
+        await transport.reauth();
+        return await operation();
+      } catch (retryError) {
+        if (isAuthError(retryError)) throw new PublisherAuthError(String(retryError));
+        throw retryError;
+      }
+    }
+  };
+  const epoch = await withSession(() => getWriterEpoch(transport));
+  if (!standalone && !replaceId && !row.write_target) {
+    const found = await withSession(() => existingReply(transport, row.parent_uri, epoch));
     if (found) {
       const claimed = await store.get(row.mention_key);
       await store.mark(row.mention_key, "published", { replyUri: found, rootUri: claimed?.root_uri ?? undefined });
@@ -731,48 +759,25 @@ export async function publishOne(
   }
 
   const putStarted = Date.now();
-  const put = async () => {
-    if (standalone) {
-      if (!replaceId) throw new Error("standalone publish requires replace_post_id");
-      if (collection) {
-        const envelope = JSON.parse(content) as {
-          name?: string;
-          description?: string;
-          items?: string[];
-          layout?: CollectionLayout;
-        };
-        if (typeof envelope.name !== "string" || !Array.isArray(envelope.items)) {
-          throw new Error("collection content is not a valid envelope");
-        }
-        return publishCollection(
-          transport,
-          {
-            title: envelope.name,
-            description: typeof envelope.description === "string" ? envelope.description : "",
-            itemUris: envelope.items,
-            layout: envelope.layout,
-          },
-          replaceId,
-        );
-      }
-      const kind: StandalonePostKind = row.post_kind === "long" ? "long" : "short";
-      return publishStandalone(transport, content, kind, replaceId, row.attachments ?? null);
-    }
-    return publishReply(transport, row.parent_uri, content, replaceId);
-  };
-  let published;
-  try {
-    published = await put();
-  } catch (e) {
-    if (!isAuthError(e)) throw e;
-    try {
-      await transport.reauth();
-      published = await put();
-    } catch (e2) {
-      if (isAuthError(e2)) throw new PublisherAuthError(String(e2));
-      throw e2;
+  let op: PostWrite;
+  if (!standalone) {
+    op = { type: "reply", parent: row.parent_uri, content, id: replaceId ?? undefined };
+  } else {
+    if (!replaceId) throw new Error("standalone publish requires replace_post_id");
+    if (collection) {
+      const envelope = JSON.parse(content) as { name?: string; description?: string; items?: string[]; layout?: CollectionLayout };
+      if (typeof envelope.name !== "string" || !Array.isArray(envelope.items)) throw new Error("collection content is not a valid envelope");
+      op = { type: "collection", id: replaceId, collection: {
+        title: envelope.name, description: envelope.description ?? "", itemUris: envelope.items, layout: envelope.layout,
+      } };
+    } else {
+      op = { type: "standalone", id: replaceId, content, kind: row.post_kind === "long" ? "long" : "short", attachments: row.attachments ?? null };
     }
   }
+  // Reserve the concrete revision before the first network mutation. Reauth and reclaim use this same target.
+  const candidate = row.write_target ?? await withSession(() => prepareWrite(transport, op, epoch));
+  const target = row.reconcile_only ? candidate : await store.reserveWriteTarget(row.id, row.attempts, candidate);
+  const published = await withSession(() => writePrepared(transport, op, target, row.reconcile_only));
   const publishMs = Date.now() - putStarted;
   const claimed = await store.get(row.mention_key);
   if (claimed) {
@@ -826,6 +831,7 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
         homeserverPk: cfg.homeserverPk ?? "",
         signupToken: cfg.signupToken,
         testnet: cfg.testnet === true,
+        nexusUrl: cfg.nexusUrl,
       });
     } catch (e) {
       const botPk = cfg.botPk || publicBotPk(cfg.secretKeyHex ?? "");

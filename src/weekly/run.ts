@@ -1,3 +1,4 @@
+import { postIdentityKey } from "../types.js";
 import type { Config } from "../config.js";
 import type { Store } from "../db.js";
 import { log } from "../log.js";
@@ -214,7 +215,7 @@ export async function runUpdatesSeries(opts: {
   let tokens = 0;
   for (const project of active) {
     let posts = candidates.filter((c) => c.projectIds.includes(project.id));
-    if (project.id === "jeb") posts = posts.filter((p) => !sundayUris.has(p.uri));
+    if (project.id === "jeb") posts = posts.filter((p) => !sundayUris.has(postIdentityKey(p.uri)));
     posts = posts.slice(0, 8);
     if (posts.length === 0) {
       quiet.push(project);

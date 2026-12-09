@@ -1,3 +1,7 @@
+import { buildUser } from "pubky-social-specs";
+import type { WriterEpoch } from "./bot-kit/publish/writer-epoch.js";
+import { postAppUrl } from "./links.js";
+import { parsePostUri } from "./bot-kit/types.js";
 import { getValidationLimits, PubkySpecsBuilder } from "pubky-app-specs";
 import { detectImageContentType, planFileUpload, type FileUploadPlan, type ImageContentType } from "./upload.js";
 import { AI_ROLE_PROFILE_DISCLOSURE } from "./personas/disclosure.js";
@@ -131,7 +135,7 @@ export function planAvatarUpload(botPk: string, bytes: Uint8Array, filename: str
  * (PubkySpecsBuilder.createUser). Throws if the spec validation rejects
  * the object, so an invalid profile can never reach the homeserver.
  */
-export function buildBotProfile(botPk: string, links: BotProfileLinks, fields: BotProfileFields = {}): BuiltProfile {
+export function buildBotProfile(botPk: string, links: BotProfileLinks, fields: BotProfileFields = {}, epoch: WriterEpoch = "v0"): BuiltProfile {
   const name = fields.name ?? BOT_PROFILE_NAME;
   const bio = fields.bio ?? BOT_PROFILE_BIO;
   const status = fields.status === undefined ? BOT_STATUS : fields.status;
@@ -141,7 +145,6 @@ export function buildBotProfile(botPk: string, links: BotProfileLinks, fields: B
   if (status && status.length > lim.statusMax) {
     throw new Error(`profile status exceeds spec userStatusMaxLength (${status.length} > ${lim.statusMax})`);
   }
-  const specs = new PubkySpecsBuilder(botPk);
   const linkList: Array<{ title: string; url: string }> = [];
   if (links.sourceUrl) linkList.push({ title: SOURCE_LINK_TITLE, url: links.sourceUrl });
   if (links.policyUrl) linkList.push({ title: HOW_I_WORK_LINK_TITLE, url: links.policyUrl });
@@ -156,6 +159,17 @@ export function buildBotProfile(botPk: string, links: BotProfileLinks, fields: B
       throw new Error(`profile link URL exceeds spec userLinkUrlMaxLength (${link.url.length} > ${lim.linkUrlMax})`);
     }
   }
+  if (epoch === "v1") {
+    // Social v1 profile links admit web URLs. Preserve the destination when the binding uses a post URI.
+    const publicLinks = linkList.map((link) => {
+      if (!link.url.startsWith("pubky://")) return link;
+      const { author, postId } = parsePostUri(link.url);
+      return { ...link, url: postAppUrl(author, postId) };
+    });
+    const profile = buildUser(botPk, { name, bio, image, status, links: publicLinks.length ? publicLinks : null });
+    return { path: profile.path, url: profile.url, json: JSON.parse(new TextDecoder().decode(profile.body)) };
+  }
+  const specs = new PubkySpecsBuilder(botPk);
   const { user, meta } = specs.createUser(name, bio, image, linkList.length ? linkList : null, status);
   return { json: user.toJson() as Record<string, unknown>, path: meta.path, url: meta.url };
 }

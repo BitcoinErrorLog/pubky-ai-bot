@@ -67,6 +67,8 @@ import {
   markTagsDone as markTagsDoneSql,
   setPublishCategories as setPublishCategoriesSql,
   supersedePublishForReplace as supersedePublishForReplaceSql,
+  reserveWriteTarget as reserveWriteTargetSql,
+  type PublishClaimRow,
   type PublishStore,
 } from "./bot-kit/publish/publish-store.js";
 import {
@@ -156,8 +158,9 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     mentionKey: string,
     author: string,
     botId: string,
+    sourceUri?: string,
   ): Promise<"claimed" | "exists" | "historical"> {
-    return claimSql(this.ingestDb(), mentionKey, author, botId);
+    return claimSql(this.ingestDb(), mentionKey, author, botId, sourceUri);
   }
 
   /**
@@ -168,13 +171,15 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     mentionKey: string,
     author: string,
     botId: string,
+    sourceUri?: string,
   ): Promise<"reopened" | "published" | "historical"> {
     const r = await this.pool.query(
-      `INSERT INTO handled_mentions (mention_key, status, author, bot_id, skip_reason, fallback_reason, notice_suppressed, quota_notice)
-       VALUES ($1, 'processing', $2, $3, NULL, NULL, FALSE, NULL)
+      `INSERT INTO handled_mentions (mention_key, status, author, bot_id, source_uri, skip_reason, fallback_reason, notice_suppressed, quota_notice)
+       VALUES ($1, 'processing', $2, $3, $4, NULL, NULL, FALSE, NULL)
        ON CONFLICT (mention_key) DO UPDATE
          SET status = 'processing',
              author = EXCLUDED.author,
+             source_uri = COALESCE(EXCLUDED.source_uri, handled_mentions.source_uri),
              skip_reason = NULL,
              fallback_reason = NULL,
              notice_suppressed = FALSE,
@@ -183,7 +188,7 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
          WHERE handled_mentions.status <> 'published'
            AND handled_mentions.bot_id = EXCLUDED.bot_id
        RETURNING mention_key`,
-      [mentionKey, author, botId],
+      [mentionKey, author, botId, sourceUri ?? null],
     );
     if (r.rowCount === 1) return "reopened";
     const existing = await this.pool.query<{ bot_id: string | null; status: string }>(
@@ -199,13 +204,14 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
    * Operator in-place re-answer: reopen even a published row (keep reply_uri)
    * so reason/publish can overwrite the existing reply.
    */
-  async reopenMentionForReplace(mentionKey: string, author: string, botId: string): Promise<void> {
+  async reopenMentionForReplace(mentionKey: string, author: string, botId: string, sourceUri?: string): Promise<void> {
     const r = await this.pool.query(
-      `INSERT INTO handled_mentions (mention_key, status, author, bot_id, skip_reason, fallback_reason, notice_suppressed, quota_notice)
-       VALUES ($1, 'processing', $2, $3, NULL, NULL, FALSE, NULL)
+      `INSERT INTO handled_mentions (mention_key, status, author, bot_id, source_uri, skip_reason, fallback_reason, notice_suppressed, quota_notice)
+       VALUES ($1, 'processing', $2, $3, $4, NULL, NULL, FALSE, NULL)
        ON CONFLICT (mention_key) DO UPDATE
          SET status = 'processing',
              author = EXCLUDED.author,
+             source_uri = COALESCE(EXCLUDED.source_uri, handled_mentions.source_uri),
              skip_reason = NULL,
              fallback_reason = NULL,
              notice_suppressed = FALSE,
@@ -213,7 +219,7 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
              updated_at = now()
          WHERE handled_mentions.bot_id = EXCLUDED.bot_id
        RETURNING mention_key`,
-      [mentionKey, author, botId],
+      [mentionKey, author, botId, sourceUri ?? null],
     );
     if (r.rowCount === 0) {
       const existing = await this.pool.query<{ bot_id: string | null }>(
@@ -233,6 +239,7 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
 
   async get(mentionKey: string): Promise<{
     status: MentionStatus;
+    source_uri?: string | null;
     reply_uri: string | null;
     root_uri: string | null;
     updated_at: Date;
@@ -280,17 +287,19 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
   /** Mentions past the reply deadline with no active publish request yet. */
   async listOverdueUnpublished(deadlineMs: number): Promise<Array<{
     mention_key: string;
+    source_uri: string | null;
     author: string;
     work_id: number | null;
     replace_post_id: string | null;
   }>> {
     const r = await this.pool.query<{
       mention_key: string;
+      source_uri: string | null;
       author: string;
       work_id: string | null;
       replace_post_id: string | null;
     }>(
-      `SELECT h.mention_key, h.author, w.id::text AS work_id,
+      `SELECT h.mention_key, h.source_uri, h.author, w.id::text AS work_id,
               w.payload->>'replace_post_id' AS replace_post_id
        FROM handled_mentions h
        LEFT JOIN work_queue w ON w.mention_key = h.mention_key AND w.status IN ('queued', 'claimed')
@@ -304,6 +313,7 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     );
     return r.rows.map((row) => ({
       mention_key: row.mention_key,
+      source_uri: row.source_uri,
       author: row.author,
       work_id: row.work_id === null ? null : Number(row.work_id),
       replace_post_id: row.replace_post_id,
@@ -577,6 +587,10 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     });
   }
 
+  async reserveWriteTarget(id: number, attempt: number, target: NonNullable<PublishClaimRow["write_target"]>) {
+    return reserveWriteTargetSql(this.ingestDb(), id, attempt, target);
+  }
+
   async getPublishRequestPostId(mentionKey: string): Promise<string | null> {
     return getPublishRequestPostIdSql(this.ingestDb(), mentionKey);
   }
@@ -588,24 +602,7 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
    * in publishOne, so a PUT that succeeded before the crash is recorded as
    * published instead of being re-published.
    */
-  async claimPublish(maxAttempts: number, staleMs = 120_000): Promise<{
-    id: number;
-    mention_key: string;
-    parent_uri: string;
-    content: string;
-    evidence_id: number | null;
-    attempts: number;
-    fail_first_attempt: boolean;
-    scrubbed: boolean;
-    replace_post_id: string | null;
-    standalone: boolean;
-    post_kind: string | null;
-    attachments: string[] | null;
-    collection_id: string | null;
-    approved_by: string | null;
-    categories: string[];
-    persona_snapshot: unknown | null;
-  } | null> {
+  async claimPublish(maxAttempts: number, staleMs = 120_000): Promise<PublishClaimRow | null> {
     return claimPublishSql(this.ingestDb(), maxAttempts, staleMs);
   }
 

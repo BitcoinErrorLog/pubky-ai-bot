@@ -33,6 +33,7 @@ async function failQueuedPublish(store: Store): Promise<void> {
 }
 
 class FakeTransport implements Transport {
+  private files = new Map<string, unknown>();
   botPk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   puts = 0;
   listErrors = 0;
@@ -42,6 +43,7 @@ class FakeTransport implements Transport {
 
   lastPath = "";
   async putJson(_path: string, json: unknown): Promise<void> {
+    this.files.set(_path, json);
     this.puts += 1;
     this.lastPath = _path;
     const parent = typeof json === "object" && json && "parent" in json ? String((json as { parent?: string }).parent) : undefined;
@@ -53,8 +55,8 @@ class FakeTransport implements Transport {
     else this.posts.push(rec);
   }
 
-  async getJson(): Promise<unknown> {
-    return { content: "ok", parent: this.posts[0]?.parent };
+  async getJson(path: string): Promise<unknown> {
+    return this.files.get(path) ?? null;
   }
 
   async listPosts(): Promise<Array<{ parent?: string; uri: string }>> {
@@ -375,12 +377,14 @@ describe("publisher skips mentions no longer processing (F-12)", () => {
 
 /** Path-aware fake homeserver: post PUTs populate the listing; tag PUTs are recorded separately. */
 class TagAwareTransport implements Transport {
+  private files = new Map<string, unknown>();
   botPk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   posts: Array<{ parent?: string; uri: string }> = [];
   tagPuts: Array<{ path: string; json: { uri?: string; label?: string } }> = [];
   tagFailures = 0;
 
   async putJson(path: string, json: unknown): Promise<void> {
+    this.files.set(path, json);
     if (path.includes("/tags/")) {
       if (this.tagFailures > 0) {
         this.tagFailures -= 1;
@@ -399,8 +403,8 @@ class TagAwareTransport implements Transport {
   }
 
   async putBytes(): Promise<void> {}
-  async getJson(): Promise<unknown> {
-    return { content: "ok" };
+  async getJson(path: string): Promise<unknown> {
+    return this.files.get(path) ?? null;
   }
   async listPosts(): Promise<Array<{ parent?: string; uri: string }>> {
     return this.posts;
@@ -656,18 +660,20 @@ describe("publisher stop awaits in-flight tick before ending the pool", () => {
 
 /** Captures the post JSON content actually PUT under the bot key. */
 class ContentCaptureTransport implements Transport {
+  private files = new Map<string, unknown>();
   botPk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   contents: string[] = [];
   lastPath = "";
 
   async putJson(path: string, json: unknown): Promise<void> {
+    this.files.set(path, json);
     if (path.includes("/tags/")) return;
     this.lastPath = path;
     this.contents.push(String((json as { content?: unknown }).content ?? ""));
   }
   async putBytes(): Promise<void> {}
-  async getJson(): Promise<unknown> {
-    return { content: "ok" };
+  async getJson(path: string): Promise<unknown> {
+    return this.files.get(path) ?? null;
   }
   async listPosts(): Promise<Array<{ parent?: string; uri: string }>> {
     return [];

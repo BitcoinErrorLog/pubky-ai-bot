@@ -1,3 +1,4 @@
+import { buildPost, buildUri, editPost } from "pubky-social-specs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { existingReply, isDirNotFound, SessionTransport, signinOrSignup } from "./homeserver.js";
 import { log } from "./log.js";
@@ -62,7 +63,7 @@ describe("SessionTransport.listPosts (F-05)", () => {
     const t = transportWith(storage);
     const posts = await t.listPosts();
     expect(posts).toHaveLength(201);
-    expect(storage.listCalls).toHaveLength(2);
+    expect(storage.listCalls).toHaveLength(3);
     expect(storage.listCalls[0].cursor).toBeNull();
     expect(storage.listCalls[0].reverse).toBe(true);
     expect(storage.listCalls[1].cursor, "second page keyed by last entry of first page").toBe(page1[199]);
@@ -82,6 +83,31 @@ describe("SessionTransport.listPosts (F-05)", () => {
     const found = await existingReply(transportWith(storage), "pubky://x/pub/pubky.app/posts/0000000000007");
     expect(found).toBe(`pubky://${BOT}${POSTS_PREFIX}P003`);
     expect(storage.listCalls, "no further pages fetched after a match").toHaveLength(1);
+  });
+});
+
+describe("Social v1 homeserver recovery", () => {
+  const owner = "8kkppkmiubfq4pxn6f73nqrhhhgkb5xyfprntc9si3np9ydbotto";
+  const author = "dzswkfy7ek3bqnoc89jxuqqfbzhjrj6mi8qthgbxxcqkdugm3rio";
+
+  it("follows a capped listing, reads only the newest slugged version and verifies the parent alias", async () => {
+    const parent = buildPost(author, { content: "Parent" });
+    const original = buildPost(owner, { content: "No longer the head" });
+    const revised = editPost(owner, original.url, { ...original.object, parent: buildUri(author, "post", parent.id) }, { slug: "latest" });
+    const unrelated = buildPost(owner, { content: "Latest unrelated post" });
+    const files = new Map([unrelated, revised, original].map((p) => [p.path, p.body]));
+    const getBytes = vi.fn((path: string) => files.get(path));
+    const ordered = [...files.keys()].sort().reverse().map((p) => `pubky://${owner}${p}`);
+    const list = vi.fn((_address: string, cursor: string | null) => {
+      const index = cursor ? ordered.indexOf(cursor) + 1 : 0;
+      return ordered.slice(index, index + 1);
+    });
+    const home = new SessionTransport(owner, { storage: { getBytes } } as never, { publicStorage: { list } } as never, {} as never);
+    const found = await existingReply(home, `pubky://${author}/pub/pubky.app/posts/${parent.id}`, "v1");
+    expect(found).toBe(buildUri(owner, "post", original.id));
+    expect(list.mock.calls.length).toBeGreaterThan(1);
+    expect(getBytes).toHaveBeenCalledWith(revised.path);
+    expect(getBytes).not.toHaveBeenCalledWith(original.path);
   });
 });
 

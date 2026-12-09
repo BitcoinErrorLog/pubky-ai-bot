@@ -42,7 +42,7 @@ import { envSwitchOn } from "./switches.js";
 import { skipEmbeddingWarmup, warmLocalEmbeddings } from "./knowledge/embed.js";
 import { policyLimitsFromEnv, policySummary } from "./policy-summary.js";
 import { decideQuotaNotice, quotaNoticeSentence } from "./quota-notice.js";
-import { parsePostUri } from "./types.js";
+import { parsePostUri, postIdentityKey, samePost } from "./types.js";
 import {
   cleanStaleVisualReservations,
   settleTextTokens,
@@ -79,8 +79,8 @@ export async function previouslyAnsweredMentions(
 ): Promise<Set<string>> {
   const answered = new Set<string>();
   for (const post of chain) {
-    if (post.uri === currentMentionUri || post.author === botPk) continue;
-    const handled = await store.get(post.uri);
+    if (samePost(post.uri, currentMentionUri) || post.author === botPk) continue;
+    const handled = await store.get(postIdentityKey(post.uri));
     if (handled?.status === "published" || handled?.reply_uri) answered.add(post.uri);
   }
   return answered;
@@ -187,7 +187,7 @@ export async function queueReapedTimeoutFallback(
   return queueFallbackReply({
     store,
     mentionKey,
-    parentUri: mentionKey,
+    parentUri: (await store.get(mentionKey))?.source_uri ?? mentionKey,
     reason: "timeout",
     replacePostId,
     persona,
@@ -322,7 +322,7 @@ export async function reapDeadlineFallbacks(
     const inserted = await queueFallbackReply({
       store,
       mentionKey: row.mention_key,
-      parentUri: row.mention_key,
+      parentUri: row.source_uri ?? row.mention_key,
       reason: "timeout",
       replacePostId: replacePostIdFromWorkPayload({ replace_post_id: row.replace_post_id }),
       persona,
@@ -342,6 +342,7 @@ export async function reasonOne(
   job: {
     id: number;
     mention_key: string;
+    source_uri?: string | null;
     author: string;
     payload?: unknown;
     persona_id?: string;
@@ -378,6 +379,8 @@ export async function reasonOne(
     }
   }
   const replacePostId = replacePostIdFromWorkPayload(job.payload);
+  let sourceUri = job.source_uri ?? job.mention_key;
+  if (job.source_uri && !samePost(sourceUri, job.mention_key)) throw new Error("work item post identity mismatch");
   // The opt-out (and general policy) author is the canonical author segment
   // of the mention's post URI, not the notification-body field the job was
   // enqueued with (audit F-D). A disagreement is logged; the URI author wins.
@@ -412,7 +415,7 @@ export async function reasonOne(
           store,
           mentionKey: job.mention_key,
           author: author,
-          parentUri: job.mention_key,
+          parentUri: sourceUri,
           reason,
           rootUri,
           persona: personaSnapshot,
@@ -442,13 +445,14 @@ export async function reasonOne(
     }
 
     const contextStarted = Date.now();
-    const view = await nexus.post(job.mention_key);
+    const view = await nexus.post(sourceUri);
     if (!view) {
       await store.mark(job.mention_key, "skipped");
       await store.finishWork(job.id, "done");
       lg.info("missing post");
       return;
     }
+    sourceUri = view.details.uri;
     if (view.details.author === botPk) {
       await store.mark(job.mention_key, "skipped");
       await store.finishWork(job.id, "done");
@@ -485,7 +489,7 @@ export async function reasonOne(
         await queueOptoutConfirm({
           store,
           mentionKey: job.mention_key,
-          parentUri: job.mention_key,
+          parentUri: sourceUri,
           kind: "opt_out",
           rootUri: job.mention_key,
           persona: personaSnapshot,
@@ -507,7 +511,7 @@ export async function reasonOne(
         await queueOptoutConfirm({
           store,
           mentionKey: job.mention_key,
-          parentUri: job.mention_key,
+          parentUri: sourceUri,
           kind: "opt_in",
           rootUri: job.mention_key,
           persona: personaSnapshot,
@@ -551,7 +555,7 @@ export async function reasonOne(
       botPk,
     );
     await store.setDebugAncestors(ordered.map((p) => ({ uri: p.uri, createdAt: p.createdAt })));
-    let root = chainViews[chainViews.length - 1]?.details.uri ?? job.mention_key;
+    let root = postIdentityKey(chainViews[chainViews.length - 1]?.details.uri ?? job.mention_key);
     if (walked.unresolvedParent) {
       root = job.mention_key;
       lg.info({ event: "thread_root_unresolved" }, "thread_root_unresolved");
@@ -562,7 +566,7 @@ export async function reasonOne(
     persistFeedbackFromMention({
       cfg,
       store,
-      postUri: job.mention_key,
+      postUri: sourceUri,
       authorPk: author,
       content: chainPosts[0]?.content ?? view.details.content,
     });
@@ -644,7 +648,7 @@ export async function reasonOne(
       await queueFallbackReply({
         store,
         mentionKey: job.mention_key,
-        parentUri: job.mention_key,
+        parentUri: sourceUri,
         reason: "model_error",
         context: fallbackCtx,
         quotaPrefix,
@@ -705,7 +709,7 @@ export async function reasonOne(
           await queueFallbackReply({
             store,
             mentionKey: job.mention_key,
-            parentUri: job.mention_key,
+            parentUri: sourceUri,
             reason,
             context: fallbackCtx,
             quotaPrefix,
@@ -852,7 +856,7 @@ export async function reasonOne(
       await store.recordTagEvent({ kind: "suggested", mentionKey: job.mention_key, labels: categories });
       const publishQueued = await store.insertPublishRequest({
         mentionKey: job.mention_key,
-        parentUri: job.mention_key,
+        parentUri: sourceUri,
         content: out.content,
         evidenceId,
         categories,
@@ -885,7 +889,7 @@ export async function reasonOne(
           }
           const targetPersonTokens = [...personTokens, target.author, target.name];
           const labels =
-            targetUri === job.mention_key
+            samePost(targetUri, job.mention_key)
               ? categories
               : await composeReplyTags({
                   cfg,
@@ -896,7 +900,7 @@ export async function reasonOne(
                   personTokens: targetPersonTokens,
                 });
           await enqueueAnsweredArtifactTags(store, {
-            targetUri,
+            targetUri: target.uri,
             sourceMentionUri: job.mention_key,
             labels,
             personTokens: targetPersonTokens,

@@ -1,6 +1,6 @@
 import type { Server } from "node:http";
 import { withMention } from "./log.js";
-import { mentionKey, skipStaleFirstBoot, type Notification } from "./types.js";
+import { mentionKey, postIdentityKey, skipStaleFirstBoot, type Notification } from "./types.js";
 import { awaitWithGrace } from "./shutdown.js";
 import type { IngestStore } from "./queue/ingest-store.js";
 
@@ -168,26 +168,27 @@ export async function ingestOne(
   const parsed = mentionKey(n);
   if (!parsed) return true;
   incrementMentions("received");
-  const lg = withMention(parsed.key);
+  const key = postIdentityKey(parsed.key);
+  const lg = withMention(key);
   if (!(await store.ping())) return false;
-  const existing = await store.get(parsed.key);
+  const existing = await store.get(key);
   if (existing?.status === "published" || existing?.status === "skipped") return true;
   if (!existing || existing.status === "failed") {
-    const claimed = await store.claim(parsed.key, parsed.author, botPk);
+    const claimed = await store.claim(key, parsed.author, botPk, parsed.key);
     if (claimed === "historical") {
       lg.info({ event: "historical_persona_mention_ignored" }, "historical Jeb mention already handled");
       return true;
     }
     if (claimed === "exists") {
-      await enqueueIfIdle(store, parsed, workStaleMs, personaSnapshot);
+      await enqueueIfIdle(store, key, parsed, workStaleMs, personaSnapshot);
       return true;
     }
   } else if (existing.status === "processing") {
-    await enqueueIfIdle(store, parsed, workStaleMs, personaSnapshot);
+    await enqueueIfIdle(store, key, parsed, workStaleMs, personaSnapshot);
     return true;
   }
-  const inserted = await store.enqueueWork(parsed.key, parsed.author, parsed.kind, {
-    mentionKey: parsed.key,
+  const inserted = await store.enqueueWork(key, parsed.author, parsed.kind, {
+    mentionKey: key,
     ...(personaSnapshot ? { persona: personaSnapshot } : {}),
   });
   if (inserted) lg.info("enqueued");
@@ -196,13 +197,14 @@ export async function ingestOne(
 
 async function enqueueIfIdle(
   store: IngestStore,
+  key: string,
   parsed: { key: string; author: string; kind: string },
   workStaleMs: number,
   personaSnapshot?: IngestConfig["personaSnapshot"],
 ): Promise<void> {
-  if ((await store.hasActiveWork(parsed.key, workStaleMs)) || (await store.hasActivePublish(parsed.key))) return;
-  await store.enqueueWork(parsed.key, parsed.author, parsed.kind, {
-    mentionKey: parsed.key,
+  if ((await store.hasActiveWork(key, workStaleMs)) || (await store.hasActivePublish(key))) return;
+  await store.enqueueWork(key, parsed.author, parsed.kind, {
+    mentionKey: key,
     ...(personaSnapshot ? { persona: personaSnapshot } : {}),
   });
 }

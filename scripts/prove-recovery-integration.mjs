@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import pg from "pg";
 import { recoverLegacyWeeklyPost } from "../.prove-emit/weekly/store.js";
 import { JEB_PUBKY } from "../.prove-emit/weekly/types.js";
-import { claimPublish, markPublishDone, markPublishFailed, markPublishRetry } from "../.prove-emit/bot-kit/publish/publish-store.js";
+import { claimPublish, markPublishDone, markPublishFailed, markPublishRetry, reserveWriteTarget } from "../.prove-emit/bot-kit/publish/publish-store.js";
 import { publishOne } from "../.prove-emit/bot-kit/publish/publisher.js";
 import { createRunPublishHooks } from "../.prove-emit/publish.js";
 import { standaloneMentionKey } from "../.prove-emit/bot-kit/publish/publisher.js";
@@ -28,13 +28,15 @@ class FakeTransport {
   botPk = JEB_PUBKY;
   puts = 0;
   lastPath = "";
+  files = new Map();
   async putBytes() {}
-  async putJson(path) {
+  async putJson(path, json) {
+    this.files.set(path, json);
     this.puts += 1;
     this.lastPath = path;
   }
-  async getJson() {
-    return {};
+  async getJson(path) {
+    return this.files.get(path) ?? null;
   }
   async listPosts() {
     return [];
@@ -133,6 +135,7 @@ const store = {
   mark: noop,
   insertPublishRequest: async () => false,
   getPublishRequestPostId: async () => null,
+  reserveWriteTarget: (id, attempt, target) => reserveWriteTarget(pool, id, attempt, target),
   claimPublish: (max) => claimPublish(pool, max),
   failExhaustedPublishes: async () => 0,
   failExhaustedArtifactTags: async () => 0,

@@ -1,3 +1,4 @@
+import type { WriteTarget } from "./post-write.js";
 import type { MentionStatus, Queryable } from "../queue/ingest-store.js";
 import type { SwitchName } from "../policy/switches.js";
 import { MAX_OPEN_TAGS } from "../tags/policy.js";
@@ -21,6 +22,8 @@ export type PublishRequestInsert = {
 };
 
 export type PublishClaimRow = {
+  reconcile_only: boolean;
+  write_target: WriteTarget | null;
   id: number;
   mention_key: string;
   parent_uri: string;
@@ -92,6 +95,7 @@ export interface PublishStore {
   claimPublish(maxAttempts: number, staleMs?: number): Promise<PublishClaimRow | null>;
   failExhaustedPublishes(maxAttempts: number, staleMs?: number): Promise<number>;
   failExhaustedArtifactTags(maxAttempts: number, staleMs?: number): Promise<number>;
+  reserveWriteTarget(id: number, attempt: number, target: WriteTarget): Promise<WriteTarget>;
   markPublishDone(id: number): Promise<void>;
   markPublishRetry(id: number, err: string, attempts: number): Promise<void>;
   markPublishFailed(id: number, err: string): Promise<void>;
@@ -155,6 +159,17 @@ export async function insertPublishRequest(db: Queryable, row: PublishRequestIns
   return (r.rowCount ?? 0) > 0;
 }
 
+/** One target per row, across worker restarts and authentication renewal. A stale claimant cannot reserve a target. */
+export async function reserveWriteTarget(db: Queryable, id: number, attempt: number, target: WriteTarget): Promise<WriteTarget> {
+  const result = await db.query(
+    `UPDATE publish_requests SET write_target = COALESCE(write_target, $3::jsonb), updated_at = now()
+     WHERE id = $1 AND attempts = $2 AND status = 'publishing' RETURNING write_target`,
+    [id, attempt, JSON.stringify(target)],
+  );
+  if (!result.rows[0]) throw new Error("publish claim was superseded");
+  return result.rows[0].write_target as WriteTarget;
+}
+
 export async function getPublishRequestPostId(db: Queryable, mentionKey: string): Promise<string | null> {
   const r = await db.query(
     `SELECT replace_post_id FROM publish_requests WHERE mention_key = $1 ORDER BY id DESC LIMIT 1`,
@@ -173,7 +188,8 @@ export async function claimPublish(
   const r = await db.query(
     `WITH candidate AS (
        SELECT id FROM publish_requests
-       WHERE attempts < $1 AND (
+       WHERE (attempts < $1 OR status = 'publishing' OR
+           (attempts = $1 AND (write_target IS NOT NULL OR last_error IS NOT NULL))) AND (
            (status IN ('queued', 'retry') AND next_attempt_at <= now())
            OR (status = 'publishing' AND updated_at < now() - ($2::text || ' milliseconds')::interval)
          )
@@ -184,7 +200,7 @@ export async function claimPublish(
        WHERE p.id = (SELECT id FROM candidate)
        RETURNING p.id, p.mention_key, p.parent_uri, p.content, p.evidence_id, p.attempts,
          p.fail_first_attempt, p.scrubbed, p.replace_post_id, p.standalone, p.post_kind,
-         p.attachments, p.collection_id, p.approved_by, p.categories
+         p.attachments, p.collection_id, p.approved_by, p.categories, p.write_target, (p.attempts > $1) AS reconcile_only
      )
      SELECT updated.*,
        (
@@ -201,6 +217,8 @@ export async function claimPublish(
   const attachments = Array.isArray(row.attachments) ? row.attachments.map(String) : null;
   return {
     id: Number(row.id),
+    reconcile_only: row.reconcile_only === true,
+    write_target: (row.write_target as WriteTarget | null) ?? null,
     mention_key: row.mention_key as string,
     parent_uri: row.parent_uri as string,
     content: row.content as string,
@@ -219,18 +237,14 @@ export async function claimPublish(
   };
 }
 
-export async function failExhaustedPublishes(
-  db: Queryable,
-  maxAttempts: number,
-  staleMs = 120_000,
-): Promise<number> {
+export async function failExhaustedPublishes(db: Queryable, maxAttempts: number, _staleMs?: number): Promise<number> {
+  // A crashed worker leaves 'publishing'. Even at the cap it is reclaimed to verify, without
+  // writing. A completed verification that could not confirm the post comes back as 'retry'.
   const r = await db.query(
     `UPDATE publish_requests SET status = 'failed', updated_at = now()
-       WHERE attempts >= $1 AND (
-         status = 'retry'
-         OR (status = 'publishing' AND updated_at < now() - ($2::text || ' milliseconds')::interval)
-       )`,
-    [maxAttempts, String(staleMs)],
+       WHERE status = 'retry' AND (attempts > $1 OR
+         (attempts = $1 AND write_target IS NULL AND last_error IS NULL))`,
+    [maxAttempts],
   );
   return r.rowCount ?? 0;
 }
@@ -252,7 +266,7 @@ export async function failExhaustedArtifactTags(
 }
 
 export async function markPublishDone(db: Queryable, id: number): Promise<void> {
-  await db.query(`UPDATE publish_requests SET status = 'published', updated_at = now() WHERE id = $1`, [id]);
+  await db.query(`UPDATE publish_requests SET status = 'published', updated_at = now() WHERE id = $1 AND status <> 'superseded'`, [id]);
 }
 
 export async function markPublishScrubbed(db: Queryable, id: number): Promise<void> {
@@ -271,8 +285,8 @@ export async function markPublishRetry(db: Queryable, id: number, err: string, a
   await db.query(
     `UPDATE publish_requests SET status = 'retry', last_error = $2,
        next_attempt_at = now() + ($3::text || ' milliseconds')::interval, updated_at = now()
-       WHERE id = $1 AND status <> 'published'`,
-    [id, err.slice(0, 500), String(backoffMs)],
+       WHERE id = $1 AND status = 'publishing' AND attempts = $4`,
+    [id, err.slice(0, 500), String(backoffMs), attempts],
   );
 }
 
