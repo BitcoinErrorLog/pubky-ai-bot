@@ -1,7 +1,9 @@
 import { buildUri, decodeObject } from "pubky-social-specs";
 import { fetchJson } from "../http.js";
+import type { Transport } from "./homeserver.js";
 
 export type WriterEpoch = "v0" | "v1";
+type EpochStorage = Pick<Transport, "botPk" | "getBytes" | "getJson">;
 
 export function configuredWriterEpoch(value = process.env.JEB_WRITER_EPOCH): WriterEpoch {
   if (value === undefined || value === "v0") return "v0";
@@ -37,7 +39,7 @@ export class WriterEpochUnavailable extends Error {
 }
 
 export async function resolveWriterEpoch(
-  transport: { botPk: string; getJson(path: string): Promise<unknown> },
+  transport: EpochStorage,
   expected = configuredWriterEpoch(),
   nexusUrl = process.env.JEB_NEXUS_URL?.trim() || "https://nexus.staging.pubky.app",
 ): Promise<WriterEpoch> {
@@ -49,14 +51,16 @@ export async function resolveWriterEpoch(
 }
 
 async function verifyWriterEpoch(
-  transport: { botPk: string; getJson(path: string): Promise<unknown> },
+  transport: EpochStorage,
   expected: WriterEpoch,
   nexusUrl: string,
 ): Promise<WriterEpoch> {
   let profilePresent = true;
   try {
-    const profile = await transport.getJson(PROFILE);
-    decodeObject(buildUri(transport.botPk, "user"), new TextEncoder().encode(JSON.stringify(profile)), "user");
+    const body = transport.getBytes
+      ? await transport.getBytes(PROFILE)
+      : new TextEncoder().encode(JSON.stringify(await transport.getJson(PROFILE)));
+    decodeObject(buildUri(transport.botPk, "user"), body, "user");
   } catch (error) {
     if (!isStorageNotFound(error)) throw error;
     profilePresent = false;

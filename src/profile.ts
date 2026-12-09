@@ -1,9 +1,11 @@
-import { buildUser } from "pubky-social-specs";
+import { buildUser, decodeObject, encodeObject, type User } from "pubky-social-specs";
+import type { Transport } from "./homeserver.js";
+import { assertOutboundClean } from "./outbound-gate.js";
 import type { WriterEpoch } from "./bot-kit/publish/writer-epoch.js";
 import { postAppUrl } from "./links.js";
 import { parsePostUri } from "./bot-kit/types.js";
 import { getValidationLimits, PubkySpecsBuilder } from "pubky-app-specs";
-import { detectImageContentType, planFileUpload, type FileUploadPlan, type ImageContentType } from "./upload.js";
+import { detectImageContentType, planFileUpload, putMedia, type FileUploadPlan, type ImageContentType, type MediaUpload } from "./upload.js";
 import { AI_ROLE_PROFILE_DISCLOSURE } from "./personas/disclosure.js";
 
 export const PROFILE_PATH = "/pub/pubky.app/profile.json";
@@ -66,6 +68,24 @@ export interface BuiltProfile {
   json: Record<string, unknown>;
   path: string;
   url: string;
+  user?: User;
+}
+
+/** Update operator-owned fields while preserving migrated media and extension values in the SDK's wire format. */
+export async function writeV1BotProfile(transport: Transport, profile: BuiltProfile, avatar?: MediaUpload): Promise<void> {
+  if (!transport.getBytes) throw new Error("v1 profile updates require raw storage reads");
+  const previous = decodeObject(profile.url, await transport.getBytes(profile.path), "user");
+  const updated = profile.user;
+  if (!updated) throw new Error("expected a v1 profile");
+  const links = updated.links?.map((link) => {
+    const prior = previous.links?.find((existing) => existing.url === link.url && existing.title === link.title);
+    return { ...prior, ...link };
+  }) ?? null;
+  const body = encodeObject(profile.url, { ...previous, ...updated, links, image: updated.image ?? previous.image });
+  assertOutboundClean(new TextDecoder().decode(body));
+  if (avatar) await putMedia(transport, avatar);
+  await transport.putBytes(profile.path, body);
+  if (!Buffer.from(body).equals(await transport.getBytes(profile.path))) throw new Error("profile readback did not match the update");
 }
 
 /** Operator-facing gate: the profile writer obeys the same write-path
@@ -167,7 +187,7 @@ export function buildBotProfile(botPk: string, links: BotProfileLinks, fields: B
       return { ...link, url: postAppUrl(author, postId) };
     });
     const profile = buildUser(botPk, { name, bio, image, status, links: publicLinks.length ? publicLinks : null });
-    return { path: profile.path, url: profile.url, json: JSON.parse(new TextDecoder().decode(profile.body)) };
+    return { path: profile.path, url: profile.url, json: JSON.parse(new TextDecoder().decode(profile.body)), user: profile.object };
   }
   const specs = new PubkySpecsBuilder(botPk);
   const { user, meta } = specs.createUser(name, bio, image, linkList.length ? linkList : null, status);

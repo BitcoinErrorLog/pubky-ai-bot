@@ -20,7 +20,6 @@
  */
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { decodeObject, encodeObject } from "pubky-social-specs";
 import { Store } from "../src/db.js";
 import { getWriterEpoch, openTransport, publicBotPk } from "../src/homeserver.js";
 import { secretFromEnv } from "../src/keys.js";
@@ -29,6 +28,7 @@ import {
   buildBotProfile,
   MAX_AVATAR_BYTES,
   resolveHowIWorkPostUri,
+  writeV1BotProfile,
 } from "../src/profile.js";
 import { loadRuntimePersona } from "../src/personas/runtime.js";
 import { assertUploadBytesClean, describeMedia, ownMediaReference, planMediaUpload, putMedia, type MediaUpload } from "../src/upload.js";
@@ -132,22 +132,14 @@ async function main(): Promise<void> {
   });
   if (await getWriterEpoch(transport) !== epoch) throw new Error("writer epoch changed before publishing profile");
   if (epoch === "v1") {
-    // Preserve extensions and the migrated avatar when the operator only changes profile copy.
-    const current = await transport.getJson(profile.path);
-    const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
-    const previous = decodeObject(profile.url, encode(current), "user");
-    const updated = decodeObject(profile.url, encode(profile.json), "user");
-    const bytes = encodeObject(profile.url, { ...previous, ...updated, image: updated.image ?? previous.image });
-    profile.json = JSON.parse(new TextDecoder().decode(bytes));
-    assertOutboundClean(JSON.stringify(profile.json));
+    await writeV1BotProfile(transport, profile, avatar);
+  } else {
+    if (avatar) await putMedia(transport, avatar);
+    await transport.putJson(profile.path, profile.json);
+    const read = await transport.getJson(profile.path);
+    if (!read || typeof read !== "object") throw new Error("profile readback failed");
   }
-  if (avatar) {
-    await putMedia(transport, avatar);
-    process.stdout.write(`file uri: ${avatar.fileUrl}\n`);
-  }
-  await transport.putJson(profile.path, profile.json);
-  const read = await transport.getJson(profile.path);
-  if (!read || typeof read !== "object") throw new Error("profile readback failed");
+  if (avatar) process.stdout.write(`file uri: ${avatar.fileUrl}\n`);
   process.stdout.write(`profile published at ${profile.url}\n`);
 }
 

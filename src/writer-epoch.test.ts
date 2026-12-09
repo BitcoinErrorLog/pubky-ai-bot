@@ -35,6 +35,17 @@ describe("the account writer gate", () => {
     await expect(resolveWriterEpoch({ botPk, getJson }, "v1", localNexus)).rejects.toThrow("Nexus");
   });
 
+  it("validates a v1 profile from its original bytes, preserving future numeric fields", async () => {
+    nexus("v1");
+    // This is a valid float. Parsing then stringifying spells it as an out-of-range integer.
+    const raw = new TextEncoder().encode('{"name":"Jeb","future_measurement":1e18}');
+    const getBytes = vi.fn(async () => raw);
+    const getJson = vi.fn(async () => flag);
+    await expect(resolveWriterEpoch({ botPk, getBytes, getJson }, "v1", localNexus)).resolves.toBe("v1");
+    expect(getBytes).toHaveBeenCalledWith("/pub/social/v1/profile.json");
+    expect(getJson.mock.calls).toEqual([["/priv/social/v1/_migrated.json"]]);
+  });
+
   it("holds all writes between profile publication and migration completion", async () => {
     nexus("v1");
     const getJson = async (path: string) => {
