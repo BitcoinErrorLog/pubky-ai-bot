@@ -118,7 +118,7 @@ async function publish() {
   const { publishOne, createRunPublishHooks } = await import("../../dist/publish.js");
   const secret = process.env.PUBKY_BOT_SECRET_KEY_HEX;
   assert.equal(publicBotPk(secret), botPk, "Staging secret must match JEB_BOT_PK");
-  const transport = await openTransport({ secretKeyHex: secret, homeserverPk: STAGING_HOMESERVER, testnet: false, nexusUrl: STAGING });
+  const transport = await openTransport({ secretKeyHex: secret, homeserverPk: STAGING_HOMESERVER, testnet: false, nexusUrl: STAGING, writerEpoch: expectedEpoch });
   assert.equal(transport.botPk, botPk);
   assert.equal(await transport.writerEpoch(), expectedEpoch);
   const before = await queuedRequest();

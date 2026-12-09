@@ -2,9 +2,8 @@ import { buildTag, buildUri } from "pubky-social-specs";
 import { getWriterEpoch } from "../publish/homeserver.js";
 import { isStorageNotFound, type WriterEpoch } from "../publish/writer-epoch.js";
 import { PubkySpecsBuilder } from "pubky-app-specs";
-import { log } from "../log.js";
 import type { Transport } from "../publish/homeserver.js";
-import { enqueuePostTag, proactiveBlocked, repliesBlocked, type PublishGateConfig } from "../publish/publisher.js";
+import { enqueuePostTag, proactiveBlocked, repliesBlocked, TagsBlockedError, type PublishGateConfig } from "../publish/publisher.js";
 import { StoppingError } from "../shutdown.js";
 import { parsePostUri, postIdentityKey } from "../types.js";
 import { AUTO_ARTIFACT_APPROVER, filterOpenTags, isValidOpenTagLabel, rejectOpenTagReason } from "./policy.js";
@@ -98,7 +97,9 @@ export function artifactTagObject(
     return { path: tag.path, url: tag.url, json: JSON.parse(new TextDecoder().decode(tag.body)) };
   }
   const specs = new PubkySpecsBuilder(botPk);
-  const { tag, meta } = specs.createTag(postUri, label);
+  // Older approvals can contain padding. The v0 SDK already strips accepted
+  // padding before hashing, but rejects a leading BOM. Keep the epoch spelling.
+  const { tag, meta } = specs.createTag(postUri.trim(), label);
   return { path: meta.path, url: meta.url, json: tag.toJson() };
 }
 
@@ -107,9 +108,11 @@ export async function putArtifactTag(
   postUri: string,
   label: string,
   vocab?: readonly string[],
+  beforePut?: () => Promise<void>,
 ): Promise<string> {
   const epoch = await getWriterEpoch(transport);
   const built = artifactTagObject(transport.botPk, postUri, label, vocab, epoch);
+  await beforePut?.();
   await transport.putJson(built.path, built.json);
   return built.url;
 }
@@ -220,37 +223,25 @@ export async function applyTags(input: ApplyTagsInput, deps: ApplyTagsDeps): Pro
       if (row) await deps.store.markArtifactTagFailed(row.id, "tag policy dropped outbound tag label");
       continue;
     }
-    const uri = await putArtifactTag(transport, input.targetUri, label);
-    const row = await deps.store.getArtifactTag(input.targetUri, label);
-    if (row?.status === "revoked") {
-      try {
-        await deleteArtifactTag(transport, input.targetUri, label);
-      } catch (e) {
-        log.warn(
-          { uri: input.targetUri, label, err: String(e) },
-          "artifact tag rollback DELETE failed; row stayed revoked",
-        );
+    await deps.store.withArtifactTag(input.targetUri, label, async (tag) => {
+      if (!tag || !["queued", "retry", "publishing", "published"].includes(tag.status)) return;
+      if (tag.status === "published" && tag.tag_uri) {
+        uris.push(tag.tag_uri);
+        return;
       }
-      continue;
-    }
-    if (row) {
-      const done = await deps.store.markArtifactTagDone(row.id, uri);
-      if (done === 0) {
-        const again = await deps.store.getArtifactTag(input.targetUri, label);
-        if (again?.status === "revoked") {
-          try {
-            await deleteArtifactTag(transport, input.targetUri, label);
-          } catch (e) {
-            log.warn(
-              { uri: input.targetUri, label, err: String(e) },
-              "artifact tag rollback DELETE failed; row stayed revoked",
-            );
-          }
-          continue;
+      const checkGates = async () => {
+        if (await repliesBlocked(tag, cfg, envSwitchOn) || await proactiveBlocked(tag, cfg, envSwitchOn)) {
+          throw new TagsBlockedError("artifact tag writes paused");
         }
+      };
+      try {
+        const uri = await putArtifactTag(transport, tag.post_uri, label, undefined, checkGates);
+        await tag.markPublished(uri);
+        uris.push(uri);
+      } catch (error) {
+        if (!(error instanceof TagsBlockedError)) throw error;
       }
-    }
-    uris.push(uri);
+    });
   }
   return { uris, inserted };
 }

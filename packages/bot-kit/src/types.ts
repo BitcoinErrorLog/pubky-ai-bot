@@ -58,7 +58,7 @@ export const POST_ID = /^[A-Z0-9]{13}$/i;
 type PostAddress = { author: string; postId: string };
 
 export function tryParsePostUri(uri: string): PostAddress | null {
-  // Keep the ID and author grammar of historical database rows for legacy paths.
+  // Legacy database rows may contain surrounding whitespace. V1 object addresses from Nexus must be canonical.
   const legacy = /^pubky:\/\/([a-z0-9]{52})\/pub\/pubky\.app\/posts\/([A-Z0-9]{13})$/.exec(uri.trim());
   if (legacy?.[1] && legacy[2]) return { author: legacy[1], postId: legacy[2] };
   try {

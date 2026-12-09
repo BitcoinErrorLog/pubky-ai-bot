@@ -12,6 +12,7 @@
  * `--edit <postId>`: overwrite an existing post in place (same URI). Existing
  * v0 attachments are dropped unless repeated via `--keep-attachment <file uri>`.
  * A v1 edit keeps its existing attachments when no attachment options are given.
+ * Use `--clear-attachments` with --edit to explicitly remove them all.
  * Media is written before the post. v0 uses a blob and file descriptor.
  * v1 writes content-addressed bytes and attaches the public file URI.
  * Specs validation: 2000 chars (short) / 50000 (long) via createPost.
@@ -25,7 +26,7 @@ import path from "node:path";
 import { buildUri, decodeObject } from "pubky-social-specs";
 import { allocateUniquePostId } from "../src/bot-kit/crockford.js";
 import { buildV1NewPost, prepareWrite, writePrepared, type PostWrite } from "../src/bot-kit/publish/post-write.js";
-import { configuredWriterEpoch } from "../src/bot-kit/publish/writer-epoch.js";
+import { writerConfigFromEnv } from "../src/writer-config.js";
 import { Store } from "../src/db.js";
 import { getWriterEpoch, openTransport, publicBotPk } from "../src/homeserver.js";
 import { secretFromEnv } from "../src/keys.js";
@@ -116,8 +117,9 @@ async function deletePost(id: string): Promise<void> {
     throw new Error("bot id unknown: set key material (publisher env) or JEB_BOT_PK");
   }
   const postPath = `/pub/pubky.app/posts/${id}`;
+  const writerConfig = writerConfigFromEnv();
   if (dryRun) {
-    const ref = configuredWriterEpoch() === "v1" ? buildUri(botPk, "post", id) : `pubky://${botPk}${postPath}`;
+    const ref = writerConfig.writerEpoch === "v1" ? buildUri(botPk, "post", id) : `pubky://${botPk}${postPath}`;
     process.stdout.write(`would delete: ${ref}\n`);
     return;
   }
@@ -127,6 +129,7 @@ async function deletePost(id: string): Promise<void> {
     homeserverPk: process.env.JEB_HOMESERVER?.trim() ?? "",
     signupToken: process.env.JEB_SIGNUP_TOKEN?.trim() || undefined,
     testnet: process.env.JEB_TESTNET === "1",
+    ...writerConfig,
   });
   const deleted = await deleteOwnedPost(transport, id);
   process.stdout.write(`deleted: ${deleted}\n`);
@@ -159,6 +162,11 @@ async function main(): Promise<void> {
   const editId = editIdRaw === undefined ? undefined : parseStandalonePostId(editIdRaw);
   const keptRaw = flagValues("--keep-attachment");
   if (keptRaw.length > 0 && editId === undefined) throw new Error("--keep-attachment requires --edit");
+  const clearAttachments = process.argv.includes("--clear-attachments");
+  if (clearAttachments && !editId) throw new Error("--clear-attachments requires --edit");
+  if (clearAttachments && (keptRaw.length || attachPaths.length)) {
+    throw new Error("--clear-attachments cannot be combined with --attach or --keep-attachment");
+  }
   assertAttachmentCount(attachPaths.length + keptRaw.length);
 
   const secret = trySecret();
@@ -167,7 +175,8 @@ async function main(): Promise<void> {
     throw new Error("bot id unknown: set key material (publisher env) or JEB_BOT_PK");
   }
 
-  const epoch = configuredWriterEpoch();
+  const writerConfig = writerConfigFromEnv();
+  const epoch = writerConfig.writerEpoch;
   const uploads: MediaUpload[] = [];
   for (const attachPath of attachPaths) {
     const bytes = new Uint8Array(await readFile(attachPath));
@@ -179,8 +188,11 @@ async function main(): Promise<void> {
   const kept = keptRaw.map((k) => ownMediaReference(k, botPk));
   let attachments = [...kept, ...uploads.map((u) => u.fileUrl)];
   const id = editId ?? allocateUniquePostId();
-  warnVoice(content);
+  if (epoch === "v0" && editId) {
+    process.stderr.write("warning: v0 --edit writes a standalone post; editing a reply will drop its parent\n");
+  }
   if (dryRun) {
+    warnVoice(content);
     for (const upload of uploads) process.stdout.write(describeMedia(botPk, upload));
     if (epoch === "v1") {
       const preview = buildV1NewPost(botPk, { type: "standalone", kind, content, attachments, id });
@@ -206,6 +218,7 @@ async function main(): Promise<void> {
     homeserverPk: process.env.JEB_HOMESERVER?.trim() ?? "",
     signupToken: process.env.JEB_SIGNUP_TOKEN?.trim() || undefined,
     testnet: process.env.JEB_TESTNET === "1",
+    ...writerConfig,
   });
   if (await getWriterEpoch(transport) !== epoch) throw new Error("writer epoch changed before publish");
   let expectedHead: string | undefined;
@@ -214,15 +227,16 @@ async function main(): Promise<void> {
     if (!current) throw new Error("v1 edit requires an existing post head");
     expectedHead = current.path;
     const at = `pubky://${botPk}${current.path}`;
-    const head = decodeObject(at, new TextEncoder().encode(JSON.stringify(current.json)), "post");
+    const head = decodeObject(at, current.body ?? new TextEncoder().encode(JSON.stringify(current.json)), "post");
     if (kindOption === undefined) {
       if (head.kind !== "article" && head.kind !== "note") throw new Error(`cannot edit ${head.kind} as text without --kind`);
       kind = head.kind === "article" ? "long" : "short";
       content = contentFromFile(raw, kind);
       assertOutboundClean(content);
     }
-    if (!attachments.length) attachments = head.attachments.map((a) => a.uri);
+    if (!clearAttachments && !attachments.length) attachments = head.attachments.map((a) => a.uri);
   }
+  warnVoice(content);
   const op: PostWrite = { type: "standalone", kind, content, attachments, id, edit: Boolean(editId) };
   const target = await prepareWrite(transport, op, epoch);
   if (expectedHead && target.base !== expectedHead) throw new Error("post changed while preparing the edit");

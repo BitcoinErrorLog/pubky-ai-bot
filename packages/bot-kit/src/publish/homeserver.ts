@@ -3,7 +3,7 @@ import { isNotRegistered } from "../security/auth-error.js";
 import { log } from "../log.js";
 import { parseUri, buildUri, decodeObject } from "pubky-social-specs";
 import type { CollectionLayout, StandalonePostKind } from "./post.js";
-import { writePost, type PostHead } from "./post-write.js";
+import { PublishReconciliationRequired, writePost, type PostHead } from "./post-write.js";
 import { isStorageNotFound, resolveWriterEpoch, WriterEpochUnavailable, type WriterEpoch } from "./writer-epoch.js";
 import { POSTS_PREFIX, samePost } from "../types.js";
 
@@ -69,7 +69,7 @@ export class SessionTransport implements Transport {
     private session: Session,
     private readonly pubky: Pubky,
     private readonly signer: ReturnType<Pubky["signer"]>,
-    private readonly nexusUrl?: string,
+    private readonly writerConfig: { writerEpoch: WriterEpoch; nexusUrl: string },
   ) {}
 
   async putJson(path: string, json: unknown): Promise<void> {
@@ -99,7 +99,7 @@ export class SessionTransport implements Transport {
   }
 
   writerEpoch(): Promise<WriterEpoch> {
-    return resolveWriterEpoch(this, undefined, this.nexusUrl);
+    return resolveWriterEpoch(this, this.writerConfig.writerEpoch, this.writerConfig.nexusUrl);
   }
 
   private async *listPaths(prefix: string): AsyncGenerator<string> {
@@ -154,13 +154,19 @@ export class SessionTransport implements Transport {
     const matches = (parent: string | undefined) => !!parent && !!opts?.untilParent &&
       (parent === opts.untilParent || samePost(parent, opts.untilParent));
     const socialIds = new Set<string>();
+    let unreadable: string | undefined;
     if (opts?.epoch === "v1") {
       for await (const path of this.listPaths("/pub/social/v1/posts/")) {
-        const at = parseUri(`pubky://${this.botPk}${path}`);
+        let at;
+        try { at = parseUri(`pubky://${this.botPk}${path}`); }
+        catch { unreadable ??= path; continue; }
         // Reverse lexical LIST orders a post's largest edit id first, including slugged revisions.
         if (at.kind !== "post" || !at.editId || socialIds.has(at.id)) continue;
         socialIds.add(at.id);
-        const current = decodeObject(`pubky://${this.botPk}${path}`, await this.getBytes(path), "post");
+        const bytes = await this.getBytes(path);
+        let current;
+        try { current = decodeObject(`pubky://${this.botPk}${path}`, bytes, "post"); }
+        catch { unreadable ??= path; continue; }
         const parent = current.parent ?? undefined;
         out.push({ parent, uri: buildUri(this.botPk, "post", at.id) });
         if (matches(parent)) return out;
@@ -172,10 +178,11 @@ export class SessionTransport implements Transport {
       const json = await this.pubky.publicStorage.getJson(uri as never) as { parent?: string };
       out.push({ parent: json.parent, uri });
       if (matches(json.parent)) {
-        if (opts?.epoch === "v1") throw new Error("previous reply has no migrated v1 version; reconcile before publishing");
+        if (opts?.epoch === "v1") throw new PublishReconciliationRequired(`previous reply has no migrated v1 version; reconcile ${uri} before publishing`);
         return out;
       }
     }
+    if (unreadable) throw new PublishReconciliationRequired(`cannot verify historical replies; unreadable path: ${unreadable}`);
     return out;
   }
 }
@@ -185,7 +192,8 @@ export async function openTransport(opts: {
   homeserverPk: string;
   signupToken?: string;
   testnet: boolean;
-  nexusUrl?: string;
+  nexusUrl: string;
+  writerEpoch: WriterEpoch;
 }): Promise<Transport> {
   const raw = Buffer.from(opts.secretKeyHex, "hex");
   if (raw.length !== 32) throw new Error("secret must be 32 bytes");
@@ -194,7 +202,7 @@ export async function openTransport(opts: {
   const pubky = opts.testnet ? Pubky.testnet() : new Pubky();
   const signer = pubky.signer(keypair);
   const session = await signinOrSignup(signer, opts, botPk);
-  return new SessionTransport(botPk, session, pubky, signer, opts.nexusUrl);
+  return new SessionTransport(botPk, session, pubky, signer, { writerEpoch: opts.writerEpoch, nexusUrl: opts.nexusUrl });
 }
 
 export function publicBotPk(secretKeyHex: string): string {

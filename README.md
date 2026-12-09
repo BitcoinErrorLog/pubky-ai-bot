@@ -24,6 +24,33 @@ Env-driven (`JEB_*`). See `.env.example` (names only). Never commit a real `.env
 
 Jeb accepts mentions and replies from both social epochs. `JEB_WRITER_EPOCH` selects the format of Jeb's own writes and defaults to `v0`. To migrate an existing bot, pause all publishers and operator scripts, drain or reconcile outstanding writes, then run the official social migrator on the same account. Review the migration report and skipped objects. Once the private completion record, public v1 profile and Nexus epoch agree, set `JEB_WRITER_EPOCH=v1` for every Jeb writer and resume. After the epoch change Nexus ignores writes from a v0-only release. [Migration tool](https://github.com/pubky/pubky-social-specs/tree/9e29ffa99a8490121ecc1feed914314282d49d89/migrator)
 
+#### Recover a pending publish during migration
+
+Stop the v0 writers and let the queue drain before migrating the account. On the publisher database, inspect any remaining requests:
+
+```sql
+SELECT id, status, parent_uri, write_target->>'id' AS post_id,
+       write_target->>'epoch' AS reserved_epoch, recovery_action, last_error
+FROM publish_requests
+WHERE status IN ('queued', 'publishing', 'retry') ORDER BY id;
+```
+
+A held request stays in the queue and blocks the deadline fallback. Check the migration report and the public homeserver under the bot key. A reservation identifies the legacy object at `/pub/pubky.app/posts/<post_id>` and its migrated revisions at `/pub/social/v1/posts/<post_id>/`. For a legacy reply discovered by parent, the error includes the existing reply URI. If a legacy reply exists but its v1 copy is missing, resolve that object in the migration report first. For a malformed historical revision, inspect the reported path and restore a valid version from the account backup. Keep the request held while the owner or contents are uncertain.
+
+After inspecting one request and confirming that all old writers have stopped, release that request by numeric id (psql variable `request_id`):
+
+```sql
+UPDATE publish_requests SET recovery_action = 'resume', attempts = 0, next_attempt_at = now(), updated_at = now()
+WHERE id = :'request_id' AND status = 'retry' AND recovery_action = 'hold'
+RETURNING id;
+```
+
+The signer checks the data again. It confirms an existing matching migrated reply, or reuses the original id of an unwritten new post only after checking the legacy object and both public and private v1 trees. A conflicting object, a missing replacement, or an unresolved migration holds the request again. Verify that its final status is `published` and that the mention links to the intended reply. A replacement requested while publishing or held can be retried after recovery finishes.
+
+Newly ingested posts whose creation falls after installation of migration 119 (allowing the two-hour post ID clock tolerance) use the publisher queue as their reply record. Pre-upgrade posts, imported or manually requeued mentions, and targetless retries check the homeserver for an earlier reply. Keep the database with its signer. If restoring an older database backup that missed writes, stop writers and set `public.publisher_history_cutover.started_at` to the restore time and set `handled_mentions.publisher_tracks_reply` to false in one transaction before replay.
+
+The publisher health endpoint reports `writer_epoch` as `checking`, `confirmed` or `paused`. A failed homeserver sign-in also sets `publisher_auth` to `failed`. If Nexus is unavailable, the publisher pauses, then checks again after 30 seconds. An invalid `JEB_WRITER_EPOCH` stops startup.
+
 Model calls always set `temperature` explicitly (never the SDK default): `JEB_MODEL_TEMPERATURE` (0..2) overrides, otherwise `1` is sent. Moonshot `kimi-k3` (`JEB_MODEL_BASE_URL=https://api.moonshot.ai/v1`) rejects any temperature other than `1`. `JEB_MODEL_MAX_OUTPUT_TOKENS` defaults to 4096 (hard max 16384) and is sent on every answer/tool-loop model call.
 
 Web research (`search_web`): `JEB_WEB_PROVIDER=kimi|brave|off` (default `kimi`). Jeb uses Kimi Search Pro by default, supports Basic source cards, and permits URL Fetch only for an exact HTTPS URL returned earlier in the same mention. Calls use the existing model credential, atomic per-mention/global reservations, screened evidence, and the limits documented in `docs/kimi-web-search.md`. Brave Search remains available with `JEB_BRAVE_API_KEY`. Kill switch: `web` (`JEB_SWITCH_WEB=1` or admin `POST /admin/switch/web`).
@@ -121,6 +148,8 @@ npm run post:publish -- --dry-run --file ./correction-post.txt
 ### Requeue skipped or failed mentions
 
 Use this when a policy bug skipped a real user and you want the reason/publish loop to answer them. It does not need key material (same as ingest-knowledge). Honours `JEB_SKIP_MIGRATIONS=1`. Fetches each post from Nexus (`JEB_NEXUS_URL`), confirms it mentions the bot or replies to a bot post, sets `handled_mentions` to `processing` (clears `skip_reason` / `fallback_reason`), and `enqueueWork` as `mention` or `reply`. Already-published rows are left alone unless `--replace` is set.
+
+Older releases could advance the notification cursor past a v1 mention. For a missed mention, check the thread for a previous Jeb answer, then pass the known v1 URI to `--role requeue --mention` without `--replace`. A mention missing from the database can be queued this way. Replaying the whole notification cursor may answer unrelated old conversations.
 
 Every requeued work item carries the persona snapshot `{id, version, hash}` that reason requires. The snapshot recorded for the mention (its answer evidence, else the work item ingest queued) is kept; a mention with no recorded snapshot gets the loaded runtime persona (`JEB_DEFAULT_PERSONA`, default `jeb`). If the recorded snapshot is not the loaded runtime persona, requeue prints `skipped <uri>: persisted persona snapshot <id>@<version> (<hash prefix>) from <evidence|work_queue> is not the loaded runtime persona …` and changes nothing. When a queued or claimed work item already exists, the snapshot is merged into it.
 

@@ -1,15 +1,10 @@
 import { buildUri, decodeObject } from "pubky-social-specs";
+import { isAuthError } from "../security/auth-error.js";
 import { fetchJson } from "../http.js";
 import type { Transport } from "./homeserver.js";
 
 export type WriterEpoch = "v0" | "v1";
 type EpochStorage = Pick<Transport, "botPk" | "getBytes" | "getJson">;
-
-export function configuredWriterEpoch(value = process.env.JEB_WRITER_EPOCH): WriterEpoch {
-  if (value === undefined || value === "v0") return "v0";
-  if (value === "v1") return value;
-  throw new Error("JEB_WRITER_EPOCH must be v0 or v1");
-}
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -28,7 +23,7 @@ const TRANSFORM_REV = 4;
 
 /** An unavailable guard defers all writes. It is not a failed attempt at publishing a particular row. */
 export class WriterEpochUnavailable extends Error {
-  constructor(cause: unknown) {
+  constructor(cause: unknown, readonly sessionAuthRequired = isAuthError(cause)) {
     super(cause instanceof Error ? cause.message : "Could not verify the writer epoch", { cause });
     this.name = "WriterEpochUnavailable";
   }
@@ -40,8 +35,8 @@ export class WriterEpochUnavailable extends Error {
 
 export async function resolveWriterEpoch(
   transport: EpochStorage,
-  expected = configuredWriterEpoch(),
-  nexusUrl = process.env.JEB_NEXUS_URL?.trim() || "https://nexus.staging.pubky.app",
+  expected: WriterEpoch,
+  nexusUrl: string,
 ): Promise<WriterEpoch> {
   try {
     return await verifyWriterEpoch(transport, expected, nexusUrl);
@@ -80,7 +75,8 @@ async function verifyWriterEpoch(
   if (status === 404 && expected === "v0" && !profilePresent) return expected;
   if (status !== 200 || !record(body) || !record(body.details)
     || body.details.id !== transport.botPk || body.details.epoch !== expected || body.details.deleted === true) {
-    throw new Error(`Nexus has not confirmed the configured writer epoch (${expected}, HTTP ${status})`);
+    // Nexus HTTP errors cannot be resolved by renewing a homeserver session.
+    throw new WriterEpochUnavailable(new Error(`Nexus has not confirmed the configured writer epoch (${expected}, HTTP ${status})`), false);
   }
   return expected;
 }

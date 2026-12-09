@@ -240,8 +240,8 @@ export function createRunPublishHooks(
     ...(persona
       ? {
           validatePersonaSnapshot: (snapshot: unknown) => matchesPersonaSnapshot(snapshot, persona),
-          personaSwitchOn: async (stage: "replies" | "tags") => {
-            const store = getStore();
+          personaSwitchOn: async (stage, locked) => {
+            const store = locked ?? getStore();
             if (!store) return true;
             return store.personaSwitchOn(persona.snapshot.pack.id, stage);
           },

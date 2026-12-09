@@ -1,5 +1,5 @@
 import { buildUri } from "pubky-social-specs";
-import { configuredWriterEpoch } from "../bot-kit/publish/writer-epoch.js";
+import { writerConfigFromEnv } from "../writer-config.js";
 import type { Config } from "../config.js";
 import type { Store } from "../db.js";
 import { scanOutboundText } from "../outbound-gate.js";
@@ -48,7 +48,7 @@ export async function enqueueWeeklyArticle(
     .filter((t) => isValidTagLabel(t));
   const content = longPostContent(prepared.title, prepared.body);
   const mentionKey = standaloneMentionKey({ content, kind: "long" });
-  const epoch = configuredWriterEpoch();
+  const epoch = writerConfigFromEnv().writerEpoch;
   const client = await store.pool.connect();
   try {
     await client.query("BEGIN");

@@ -1,3 +1,6 @@
+import { PUBKY_POST_ID_FUTURE_SLACK_MS, timestampMsFromPostId } from "../crockford.js";
+import { tryParsePostUri } from "../types.js";
+
 /** pg.Pool / PoolClient compatible query surface — Kit does not import `pg`. */
 export type Queryable = {
   query: (
@@ -73,16 +76,21 @@ export async function claim(
   botId: string,
   sourceUri?: string,
 ): Promise<"claimed" | "exists" | "historical"> {
+  // On a rebuilt database, a first local claim can be a redelivery of an old, answered post.
+  // Account for the clock skew permitted in post ids before treating this database as authoritative.
+  const source = sourceUri && tryParsePostUri(sourceUri);
+  const createdAt = source ? timestampMsFromPostId(source.postId) : null;
+  const earliestCreation = createdAt === null ? null : new Date(createdAt - PUBKY_POST_ID_FUTURE_SLACK_MS);
   const r = await db.query(
-    `INSERT INTO handled_mentions (mention_key, status, author, bot_id, source_uri)
-       VALUES ($1, 'processing', $2, $3, $4)
+    `INSERT INTO handled_mentions (mention_key, status, author, bot_id, source_uri, publisher_tracks_reply)
+       VALUES ($1, 'processing', $2, $3, $4, EXISTS (SELECT 1 FROM public.publisher_history_cutover WHERE started_at < $5::timestamptz))
        ON CONFLICT (mention_key) DO UPDATE
          SET status = 'processing', author = EXCLUDED.author,
              source_uri = COALESCE(EXCLUDED.source_uri, handled_mentions.source_uri), updated_at = now()
          WHERE handled_mentions.status = 'failed'
            AND handled_mentions.bot_id = EXCLUDED.bot_id
        RETURNING mention_key, bot_id`,
-    [mentionKey, author, botId, sourceUri ?? null],
+    [mentionKey, author, botId, sourceUri ?? null, earliestCreation],
   );
   if (r.rowCount === 1) return "claimed";
   const existing = await db.query(

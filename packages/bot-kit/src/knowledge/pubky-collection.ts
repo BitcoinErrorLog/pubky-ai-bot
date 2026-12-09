@@ -58,12 +58,20 @@ export function assertPinnedHost(url: URL, configuredHost: string): void {
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("ssrf: bad protocol");
 }
 
+class CollectionReadUnavailable extends Error {}
+
 async function fetchPostView(nexusOrigin: string, uri: string, timeoutMs: number) {
   const { author, postId } = parsePostUri(uri);
   const configuredHost = new URL(nexusOrigin).host;
   const url = new URL(`/v0/post/${author}/${postId}`, nexusOrigin);
   assertPinnedHost(url, configuredHost);
-  const { status, body } = await fetchJson(url, timeoutMs);
+  const { status, body } = await fetchJson(url, timeoutMs).catch((error: unknown) => {
+    if (error instanceof TypeError || (error instanceof Error && error.name === "AbortError")) {
+      throw new CollectionReadUnavailable("Nexus connection unavailable", { cause: error });
+    }
+    throw error;
+  });
+  if (status >= 500 || status === 408 || status === 429) throw new CollectionReadUnavailable(`nexus post HTTP ${status}`);
   if (status !== 200) throw new Error(`nexus post HTTP ${status} ${uri}`);
   const view = parsePostView(body);
   if (!view || !samePost(view.details.uri, uri)) throw new Error(`Invalid Nexus post response for ${uri}`);
@@ -91,7 +99,7 @@ async function mapLimit<T, R>(
 
 export async function loadCollectionDocuments(
   entry: SourceEntry,
-  opts?: { timeoutMs?: number; maxItems?: number; deadlineMs?: number; concurrency?: number },
+  opts?: { timeoutMs?: number; maxItems?: number; deadlineMs?: number; concurrency?: number; onUnavailable?: (path: string) => void },
 ): Promise<CollectionItemDoc[]> {
   const timeoutMs = opts?.timeoutMs ?? HTTP_COLLECTION_TIMEOUT_MS;
   const maxItems = opts?.maxItems ?? collectionMaxItems();
@@ -118,10 +126,6 @@ export async function loadCollectionDocuments(
   }
   const seen = new Set<string>();
   const slots = await mapLimit(items, concurrency, async (itemUri) => {
-    if (Date.now() > deadline) {
-      log.warn({ source: entry.id, uri: itemUri }, "skipping collection item: source deadline");
-      return undefined;
-    }
     let parsedUri;
     try {
       parsedUri = parsePostUri(itemUri);
@@ -133,10 +137,18 @@ export async function loadCollectionDocuments(
     const path = `${author}/${postId}`;
     if (seen.has(path)) return undefined;
     seen.add(path);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      opts?.onUnavailable?.(path);
+      log.warn({ source: entry.id, uri: itemUri }, "skipping collection item: source deadline");
+      return undefined;
+    }
     let view;
     try {
-      view = await fetchPostView(nexus, itemUri, timeoutMs);
+      view = await fetchPostView(nexus, itemUri, Math.min(timeoutMs, remaining));
     } catch (e) {
+      // A later ingest retries the same Nexus endpoint, regardless of which alias the collection uses.
+      if (e instanceof CollectionReadUnavailable) opts?.onUnavailable?.(path);
       const reason = e instanceof Error ? e.message : String(e);
       log.warn({ source: entry.id, uri: itemUri, reason }, "skipping collection item");
       return undefined;

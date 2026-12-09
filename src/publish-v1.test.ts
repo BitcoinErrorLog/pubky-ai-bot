@@ -1,11 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildPost, buildUri, decodeContent, decodeObject, editPost, parseUri, planPublish } from "pubky-social-specs";
 import { existingReply, publishCollection, publishStandalone, type Transport } from "./homeserver.js";
 import { buildV1NewPost, prepareWrite, writePrepared, type PostWrite } from "./bot-kit/publish/post-write.js";
 import type { WriterEpoch } from "./bot-kit/publish/writer-epoch.js";
 
 import { Store } from "./db.js";
-import { publishOne } from "./publish.js";
+import { claim as claimMention } from "./bot-kit/queue/ingest-store.js";
+import { enqueueCollectionUpsert, publishOne } from "./publish.js";
 import type { Config } from "./config.js";
 
 const owner = "8kkppkmiubfq4pxn6f73nqrhhhgkb5xyfprntc9si3np9ydbotto";
@@ -82,9 +83,13 @@ describe("Social v1 post publishing", () => {
     try {
       await store.migrate();
       await store.pool.query("UPDATE publish_requests SET status = 'failed' WHERE status IN ('queued', 'retry', 'publishing')");
-      await store.claim(parent, author, owner);
+      await store.claim(parent, author, owner, parent);
+      // Simulate a database that has tracked this mention for its entire lifetime.
+      await store.pool.query("UPDATE handled_mentions SET publisher_tracks_reply=true WHERE mention_key=$1", [parent]);
       await store.insertPublishRequest({ mentionKey: parent, parentUri: parent, content: "Durable reply", evidenceId: null });
+      const history = vi.spyOn(home, "listPosts").mockRejectedValue(new Error("unrelated unreadable history"));
       const first = await store.claimPublish(1);
+      expect(first?.check_history).toBe(false);
       expect(first?.mention_key).toBe(parent);
       const put = home.putJson.bind(home);
       home.putJson = async (path, json) => {
@@ -97,10 +102,14 @@ describe("Social v1 post publishing", () => {
       const reclaimed = await store.claimPublish(1);
       expect(reclaimed?.reconcile_only).toBe(true);
       expect(reclaimed?.write_target).toMatchObject({ owner, epoch: "v1" });
+      // The operator paused replies after the remote PUT but before the worker recovered.
+      await store.pool.query("INSERT INTO switches (name, on_flag) VALUES ('replies', true) ON CONFLICT (name) DO UPDATE SET on_flag=true");
       await publishOne(store, home, config, reclaimed!);
+      expect(history).not.toHaveBeenCalled();
       expect(home.writes).toHaveLength(1);
       expect((await store.get(parent))?.reply_uri).toBe(buildUri(owner, "post", reclaimed!.write_target!.id));
     } finally {
+      await store.pool.query("DELETE FROM switches WHERE name='replies'");
       await store.pool.query("DELETE FROM publish_requests WHERE mention_key = $1", [parent]);
       await store.pool.query("DELETE FROM handled_mentions WHERE mention_key = $1", [parent]);
       await store.close();
@@ -119,6 +128,132 @@ describe("Social v1 post publishing", () => {
     home.epoch = "v1";
     expect((await writePrepared(home, op, target)).uri).toBe(buildUri(owner, "post", target.id));
     expect(home.writes).toHaveLength(1);
+  });
+
+  it("resumes an unwritten v0 reservation only at its original id, after operator review", async () => {
+    const home = new Home();
+    home.epoch = "v0";
+    const op: PostWrite = { type: "reply", parent: legacyParent, content: "Pending answer" };
+    const target = await prepareWrite(home, op, "v0");
+    home.epoch = "v1";
+    await expect(writePrepared(home, op, target)).rejects.toThrow("reconcile");
+    const reserve = vi.fn(async (next: typeof target) => next);
+    home.files.set(`/priv/social/v1/posts/${target.id}/${target.id}.json`, {});
+    await expect(writePrepared(home, op, target, false, reserve)).rejects.toThrow("reconcile");
+    expect(reserve).not.toHaveBeenCalled();
+    home.files.clear();
+    const published = await writePrepared(home, op, target, false, reserve);
+    expect(reserve.mock.calls[0]?.[0]).toMatchObject({ epoch: "v1", id: target.id, editId: target.id });
+    expect(published.uri).toBe(buildUri(owner, "post", target.id));
+    expect(home.writes).toHaveLength(1);
+  });
+
+  it("holds a corrupt migrated revision and leaves transient reads retryable", async () => {
+    const home = new Home();
+    home.epoch = "v0";
+    const op: PostWrite = { type: "reply", parent: socialParent, content: "Old answer" };
+    const target = await prepareWrite(home, op, "v0");
+    home.epoch = "v1";
+    const readRaw = vi.fn(async (_path: string): Promise<Uint8Array> => new TextEncoder().encode("corrupt"));
+    const raw = Object.assign(home, { getBytes: readRaw });
+    await expect(writePrepared(raw, op, target)).rejects.toThrow("cannot decode migrated revision");
+    readRaw.mockResolvedValueOnce(new TextEncoder().encode("{}"));
+    await expect(writePrepared(raw, op, target)).rejects.toThrow("cannot decode migrated revision");
+    readRaw.mockRejectedValueOnce(new Error("connection reset"));
+    await expect(writePrepared(raw, op, target)).rejects.toThrow("connection reset");
+    expect(home.writes).toHaveLength(0);
+  });
+
+  it("keeps collection updates from replacing active and held reservations", async () => {
+    const store = new Store(process.env.DATABASE_URL!);
+    const opts = { botPk: owner, title: "Hold fixture", description: "old", itemUris: [legacyParent], approvedBy: "test" };
+    try {
+      await store.migrate();
+      const original = await enqueueCollectionUpsert(store, opts);
+      const row = (await store.claimPublish(5))!;
+      expect(row.mention_key).toBe(original.mentionKey);
+      const update = { ...opts, description: "updated" };
+      await expect(enqueueCollectionUpsert(store, update)).rejects.toThrow("in flight");
+      await store.holdPublish(row.id, row.attempts, "migration");
+      await expect(enqueueCollectionUpsert(store, update)).rejects.toThrow("reconciliation");
+      const held = await store.pool.query("SELECT id, status, recovery_action FROM publish_requests WHERE mention_key=$1", [original.mentionKey]);
+      expect(held.rows).toEqual([{ id: String(row.id), status: "retry", recovery_action: "hold" }]);
+    } finally {
+      await store.pool.query("DELETE FROM publish_requests WHERE collection_id=$1", [opts.title]);
+      await store.close();
+    }
+  });
+
+  it("compares the v0 post across wire representations of empty optional fields", async () => {
+    const home = new Home();
+    home.epoch = "v0";
+    const put = home.putJson.bind(home);
+    home.putJson = (path, json) => put(path, JSON.parse(JSON.stringify({ ...json, embed: null })));
+    const op: PostWrite = { type: "reply", parent: socialParent, content: "Legacy answer" };
+    const target = await prepareWrite(home, op, "v0");
+    const published = await writePrepared(home, op, target);
+    await expect(writePrepared(home, op, target, true)).resolves.toMatchObject({ uri: published.uri });
+    expect(home.writes).toHaveLength(1);
+    home.files.get(published.path)!.content = "other content";
+    await expect(writePrepared(home, op, target, true)).rejects.toThrow("without a matching stored post");
+  });
+
+  it("scans an old redelivery on a rebuilt database and trusts a post created after cutover", async () => {
+    const store = new Store(process.env.DATABASE_URL!);
+    await store.migrate();
+    const client = await store.pool.connect();
+    try {
+      await client.query("BEGIN");
+      for (const [start, expected] of [["now()", false], ["now() - interval '3 hours'", true]] as const) {
+        await client.query(`UPDATE public.publisher_history_cutover SET started_at = ${start} WHERE singleton`);
+        const uri = buildUri(author, "post", buildPost(author, { content: "Rebuild" }).id);
+        await claimMention(client, uri, author, owner, uri);
+        const { rows } = await client.query("SELECT publisher_tracks_reply FROM handled_mentions WHERE mention_key=$1", [uri]);
+        expect(rows[0].publisher_tracks_reply).toBe(expected);
+        await client.query("DELETE FROM handled_mentions WHERE mention_key=$1", [uri]);
+      }
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+      await store.close();
+    }
+  });
+
+  it("holds ambiguous writes through deadline processing and rejects a competing replacement", async () => {
+    const store = new Store(process.env.DATABASE_URL!);
+    const parent = buildUri(author, "post", buildPost(author, { content: "Ambiguous" }).id);
+    try {
+      await store.migrate();
+      await store.reopenMentionForRequeue(parent, author, owner, parent);
+      await store.insertPublishRequest({ mentionKey: parent, parentUri: parent, content: "Answer", evidenceId: null });
+      const first = (await store.claimPublish(1))!;
+      expect(first.check_history).toBe(true);
+      await expect(store.reopenMentionForReplace(parent, author, owner, parent)).rejects.toThrow("in flight");
+      await store.holdPublish(first.id, first.attempts, "legacy reply needs migration");
+      await store.failExhaustedPublishes(1);
+      expect(await store.claimPublish(1)).toBeNull();
+      expect(await store.hasActivePublish(parent)).toBe(true);
+      expect((await store.listOverdueUnpublished(0)).some(row => row.mention_key === parent)).toBe(false);
+      await expect(store.reopenMentionForReplace(parent, author, owner, parent)).rejects.toThrow("reconciliation");
+      await store.pool.query("UPDATE publish_requests SET recovery_action='resume', attempts=0 WHERE id=$1", [first.id]);
+      await store.pool.query("UPDATE handled_mentions SET publisher_tracks_reply=true WHERE mention_key=$1", [parent]);
+      const resumed = (await store.claimPublish(1))!;
+      expect(resumed.check_history).toBe(true);
+      expect(resumed.resume_migration).toBe(true);
+      const home = new Home();
+      const target = await prepareWrite(home, { type: "reply", parent, content: "Answer" }, "v1");
+      await store.reserveWriteTarget(resumed.id, resumed.attempts, target);
+      await expect(store.reserveWriteTarget(resumed.id, resumed.attempts, target, { ...target, id: "wrong" }))
+        .rejects.toThrow("superseded");
+      await store.markPublishDone(resumed.id, { attempt: resumed.attempts, replyUri: buildUri(owner, "post", target.id) });
+      await store.reopenMentionForReplace(parent, author, owner, parent);
+      await store.markPublishDone(first.id, { attempt: first.attempts, replyUri: "stale" });
+      expect((await store.get(parent))?.status).toBe("processing");
+    } finally {
+      await store.pool.query("DELETE FROM publish_requests WHERE mention_key=$1", [parent]);
+      await store.pool.query("DELETE FROM handled_mentions WHERE mention_key=$1", [parent]);
+      await store.close();
+    }
   });
 
   it("edits the latest collection revision, keeping its public id, slugged version, cover and item notes", async () => {

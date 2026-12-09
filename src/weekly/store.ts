@@ -1,4 +1,4 @@
-import { configuredWriterEpoch } from "../bot-kit/publish/writer-epoch.js";
+import { writerConfigFromEnv } from "../writer-config.js";
 import { buildUri } from "pubky-social-specs";
 import type pg from "pg";
 import { postIdentityKey } from "../types.js";
@@ -473,7 +473,7 @@ export async function recoverLegacyWeeklyPost(
     }
     const replacementId = buildStandalonePost(opts.botPk, old.content, "long").id;
     const replacementMentionKey = `weekly-recovery:${standaloneMentionKey({ content: old.content, kind: "long" })}`;
-    const replacementUri = configuredWriterEpoch() === "v1"
+    const replacementUri = writerConfigFromEnv().writerEpoch === "v1"
       ? buildUri(opts.botPk, "post", replacementId)
       : `pubky://${opts.botPk}/pub/pubky.app/posts/${replacementId}`;
     if (opts.dryRun) {

@@ -28,7 +28,7 @@ function transportWith(storage: FakeStorage): SessionTransport {
       },
     },
   };
-  return new SessionTransport(BOT, {} as never, pubky as never, {} as never);
+  return new SessionTransport(BOT, {} as never, pubky as never, {} as never, { writerEpoch: "v0", nexusUrl: "http://localhost" });
 }
 
 describe("SessionTransport.listPosts (F-05)", () => {
@@ -102,7 +102,7 @@ describe("Social v1 homeserver recovery", () => {
       const index = cursor ? ordered.indexOf(cursor) + 1 : 0;
       return ordered.slice(index, index + 1);
     });
-    const home = new SessionTransport(owner, { storage: { getBytes } } as never, { publicStorage: { list } } as never, {} as never);
+    const home = new SessionTransport(owner, { storage: { getBytes } } as never, { publicStorage: { list } } as never, {} as never, { writerEpoch: "v1", nexusUrl: "http://localhost" });
     const found = await existingReply(home, `pubky://${author}/pub/pubky.app/posts/${parent.id}`, "v1");
     expect(found).toBe(buildUri(owner, "post", original.id));
     expect(list.mock.calls.length).toBeGreaterThan(1);

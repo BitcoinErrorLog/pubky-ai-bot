@@ -97,16 +97,17 @@ signing boundary (`applyArtifactTagOne`). A row with null/blank
 `approved_by` is failed and never PUT. SQL enforces
 `CHECK (btrim(approved_by) <> '')` (migration 102).
 
-Revoke is last-writer-wins: it marks the approval row `revoked` **first**,
-then DELETEs the homeserver tag (bot keyspace). A publisher PUT that
-already claimed the row (`publishing`) cannot resurrect it —
-`markArtifactTagDone` only succeeds while status is `publishing`, and
-`markArtifactTagRetry` / `markArtifactTagFailed` refuse `revoked` rows. A
-lost race DELETEs the just-PUT tag and keeps `revoked`. Revoke of an
-already-published tag is the normal case. Revoke without an approval row is
-refused (no `--force`); apply the tag first, then revoke. Exhausted
-`retry`/`publishing` artifact rows are reaped to `failed` each publisher
-tick (`failExhaustedArtifactTags`), matching `failExhaustedPublishes`.
+Both post addresses share the five-label limit and one approval per label.
+Jeb keeps the originally approved URI to address legacy v0 tag files.
+Migration keeps prior duplicate rows as `superseded` for audit and deletion.
+Previously accepted labels above the cap retain their approvals. New approvals
+resume when the active count falls below five.
+
+During revoke, the approval shows `revoking` until its homeserver files have
+been deleted. If deletion fails or the writer is paused, inspect `--role tags
+list` and rerun the same revoke command after service resumes. Both post
+addresses work. A completed deletion shows `revoked` and permits reapproval.
+Publishers and operator commands serialize signed tag writes for the same post.
 
 A kit `applyTags` call that includes a transport may PUT an artifact tag
 while leaving the row `queued`. Finalization is the claiming publisher's

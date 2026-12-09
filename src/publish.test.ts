@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Store } from "./db.js";
 import {
@@ -414,7 +416,7 @@ class TagAwareTransport implements Transport {
 }
 
 describe("publisher waits for a confirmed writer epoch", () => {
-  it("backs off and logs once during a sustained outage, then resumes in the same process", async () => {
+  it.each(["Nexus", "session"])("reports a %s outage, backs off and resumes in the same process", async (outage) => {
     vi.useFakeTimers();
     const store = new Store(url);
     vi.spyOn(store, "migrate").mockResolvedValue();
@@ -427,19 +429,25 @@ describe("publisher waits for a confirmed writer epoch", () => {
     const warning = vi.spyOn(log, "warn");
     const home: Transport = new TagAwareTransport();
     let ready = false;
+    const reauth = vi.spyOn(home, "reauth").mockImplementation(async () => {
+      if (!ready) throw new Error("sign-in failed");
+    });
+    let health!: () => Record<string, unknown> | Promise<Record<string, unknown>>;
     home.writerEpoch = vi.fn(async () => {
-      if (!ready) throw new Error("Nexus unavailable");
+      if (!ready) throw outage === "session" ? { data: { statusCode: 401 } } : new Error("Nexus unavailable");
       return "v0" as const;
     });
     let stop: (() => Promise<void>) | undefined;
     try {
-      stop = await runPublishLoop({ databaseUrl: url, disabledEnv: false, maxPublishAttempts: 1 }, {
+      stop = await runPublishLoop({ databaseUrl: url, disabledEnv: false, maxPublishAttempts: 1, nexusUrl: "http://localhost", writerEpoch: "v0", port: 1 }, {
         transport: home, createStore: () => store, hooks: createRunPublishHooks(() => null),
-        listenHealth: () => { throw new Error("unexpected health listener"); },
+        listenHealth: (_port, _lastPoll, _host, extra) => { health = extra!; return createServer(); },
         listenAdmin: () => { throw new Error("unexpected admin listener"); }, closeServer: async () => {},
       });
       await vi.advanceTimersByTimeAsync(WRITER_EPOCH_PROBE_MS * 3);
-      expect(home.writerEpoch).toHaveBeenCalledTimes(4);
+      expect(home.writerEpoch).toHaveBeenCalledTimes(outage === "session" ? 1 : 4);
+      expect(reauth).toHaveBeenCalledTimes(outage === "session" ? 4 : 0);
+      expect(await health()).toMatchObject({ publisher_auth: outage === "session" ? "failed" : "ok", writer_epoch: "paused" });
       expect(warning.mock.calls.filter(([, message]) => String(message).includes("writer epoch unavailable"))).toHaveLength(1);
       expect(posts).not.toHaveBeenCalled();
       expect(tags).not.toHaveBeenCalled();
@@ -449,6 +457,7 @@ describe("publisher waits for a confirmed writer epoch", () => {
       expect(posts).toHaveBeenCalledTimes(1);
       expect(tags).toHaveBeenCalledTimes(1);
       expect(artifacts).toHaveBeenCalledTimes(1);
+      expect(await health()).toMatchObject({ publisher_auth: "ok", writer_epoch: "confirmed" });
     } finally {
       if (stop) await stop(); else await store.close();
       warning.mockRestore();
@@ -461,7 +470,7 @@ describe("publisher waits for a confirmed writer epoch", () => {
     const key = `pubky://${"b".repeat(52)}/pub/pubky.app/posts/003641VSSK0KG`;
     const home = new TagAwareTransport();
     const transport: Transport = home;
-    const cfg = { databaseUrl: url, disabledEnv: false, selfTags: true, maxPublishAttempts: 1 };
+    const cfg = { databaseUrl: url, disabledEnv: false, selfTags: true, maxPublishAttempts: 1, nexusUrl: "http://localhost", writerEpoch: "v0" as const };
     const hooks = { ...createRunPublishHooks(() => observer), validatePersonaSnapshot: undefined, tagMaxAttempts: 1 };
     const snapshot = async () => {
       const { rows } = await observer.pool.query(
@@ -1563,7 +1572,7 @@ describe("standalone posts, collections, and artifact tags", () => {
     ).rejects.toThrow(/artifact_tags_approved_by_nonempty|check constraint/i);
   });
 
-  it("simulated race (revoked between claim and done) leaves row revoked and tag deleted", async () => {
+  it("skips a claimed tag when the operator revoked it before PUT", async () => {
     await store.pool.query("DELETE FROM artifact_tags WHERE post_uri = $1", [foreign]);
     await enqueuePostTag(store, { postUri: foreign, label: "debate", approvedBy: "op" });
     const pending = await store.claimPendingArtifactTag(3);
@@ -1577,8 +1586,8 @@ describe("standalone posts, collections, and artifact tags", () => {
     await revokePostTag(store, t, { postUri: foreign, label: "debate", approvedBy: "op" });
     expect(deleted).toHaveLength(1);
     await applyArtifactTagOne(store, t, cfg, pending!);
-    expect(t.puts).toBe(1);
-    expect(deleted.length).toBeGreaterThanOrEqual(2);
+    expect(t.puts).toBe(0);
+    expect(deleted).toHaveLength(1);
     const listed = await store.listArtifactTags();
     expect(listed.some((r) => r.post_uri === foreign && r.label === "debate" && r.status === "revoked")).toBe(true);
     expect(listed.some((r) => r.post_uri === foreign && r.label === "debate" && r.status === "published")).toBe(false);
@@ -1612,35 +1621,136 @@ describe("standalone posts, collections, and artifact tags", () => {
     expect(listed.some((r) => r.post_uri === foreign && r.label === "debate" && r.status === "failed")).toBe(false);
   });
 
-  it("rollback DELETE failure does not route into retry (F-N1)", async () => {
+  it("finishes an in-flight PUT before revocation deletes the same file", async () => {
     await store.pool.query("DELETE FROM artifact_tags WHERE post_uri = $1", [foreign]);
     await enqueuePostTag(store, { postUri: foreign, label: "debate", approvedBy: "op" });
     const pending = await store.claimPendingArtifactTag(3);
-    expect(pending).not.toBeNull();
     const t = new FakeTransport();
-    await revokePostTag(store, t, { postUri: foreign, label: "debate", approvedBy: "op" });
-    t.deleteJson = async () => {
-      throw new Error("homeserver delete failed");
-    };
-    await applyArtifactTagOne(store, t, cfg, pending!);
-    expect(t.puts).toBe(1);
-    const listed = await store.listArtifactTags();
-    expect(listed.some((r) => r.post_uri === foreign && r.label === "debate" && r.status === "revoked")).toBe(true);
-    expect(listed.some((r) => r.post_uri === foreign && r.label === "debate" && r.status === "retry")).toBe(false);
+    let putStarted!: () => void, releasePut!: () => void;
+    const started = new Promise<void>((resolve) => { putStarted = resolve; });
+    const released = new Promise<void>((resolve) => { releasePut = resolve; });
+    const writes: string[] = [];
+    t.putJson = async (path) => { putStarted(); await released; writes.push(`put ${path}`); };
+    t.deleteJson = async (path) => { writes.push(`delete ${path}`); };
+    const putting = applyArtifactTagOne(store, t, cfg, pending!);
+    await started;
+    const revoking = revokePostTag(store, t, { postUri: foreign, label: "debate", approvedBy: "op" });
+    releasePut();
+    await Promise.all([putting, revoking]);
+    expect(writes).toHaveLength(2);
+    expect(writes[1]).toBe(writes[0]!.replace("put ", "delete "));
+    expect((await store.getArtifactTag(foreign, "debate"))?.status).toBe("revoked");
   });
 
-  it("marks revoked before DELETE so a failed DELETE still leaves the row revoked (F-N2)", async () => {
+  it.each(["worker", "inline"] as const)("rechecks the signing switch after the %s writer finishes its epoch lookup", async (writer) => {
     await store.pool.query("DELETE FROM artifact_tags WHERE post_uri = $1", [foreign]);
-    await enqueuePostTag(store, { postUri: foreign, label: "debate", approvedBy: "op" });
+    const t = Object.assign(new FakeTransport(), {
+      writerEpoch: async () => {
+        await store.setSwitch("proactive", true);
+        return "v0" as const;
+      },
+    });
+    try {
+      if (writer === "worker") {
+        await enqueuePostTag(store, { postUri: foreign, label: "debate", approvedBy: "op" });
+        const row = await store.claimPendingArtifactTag(3);
+        await expect(applyArtifactTagOne(store, t, cfg, row!)).rejects.toThrow(TagsBlockedError);
+      } else {
+        const result = await applyTags({ mode: "artifact", targetUri: foreign, labels: ["debate"], approvedBy: "op" }, { store, transport: t });
+        expect(result.uris).toEqual([]);
+      }
+      expect(t.puts).toBe(0);
+    } finally {
+      await store.setSwitch("proactive", false);
+      await store.pool.query("DELETE FROM artifact_tags WHERE post_uri = $1", [foreign]);
+    }
+  });
+
+  it("retains a failed DELETE for operator retry and blocks reapproval until it succeeds", async () => {
+    await store.pool.query("DELETE FROM artifact_tags WHERE post_uri = $1", [foreign]);
+    const opts = { postUri: foreign, label: "debate", approvedBy: "op" };
+    await enqueuePostTag(store, opts);
     const t = new FakeTransport();
-    t.deleteJson = async () => {
-      throw new Error("homeserver delete failed");
-    };
-    await expect(revokePostTag(store, t, { postUri: foreign, label: "debate", approvedBy: "op" })).rejects.toThrow(
-      /homeserver delete failed/,
-    );
-    const listed = await store.listArtifactTags();
-    expect(listed.some((r) => r.post_uri === foreign && r.label === "debate" && r.status === "revoked")).toBe(true);
+    const del = vi.fn().mockRejectedValueOnce(new Error("homeserver delete failed")).mockResolvedValue(undefined);
+    t.deleteJson = del;
+    await expect(revokePostTag(store, t, opts)).rejects.toThrow("homeserver delete failed");
+    expect((await store.getArtifactTag(foreign, "debate"))?.status).toBe("revoking");
+    await store.pool.query("UPDATE artifact_tags SET attempts = 9, updated_at = now() - interval '1 hour' WHERE post_uri = $1", [foreign]);
+    await store.failExhaustedArtifactTags(3, 120_000);
+    expect((await store.getArtifactTag(foreign, "debate"))?.status).toBe("revoking");
+    expect((await enqueuePostTag(store, opts)).inserted).toBe(false);
+    await revokePostTag(store, t, opts);
+    expect(del.mock.calls[0]).toEqual(del.mock.calls[1]);
+    expect((await store.getArtifactTag(foreign, "debate"))?.status).toBe("revoked");
+    expect((await enqueuePostTag(store, opts)).inserted).toBe(true);
+    await store.pool.query("DELETE FROM artifact_tags WHERE post_uri = $1", [foreign]);
+  });
+
+  it("migrates duplicate approvals without losing either legacy deletion target", async () => {
+    const v0 = "pubky://9o6xrx8wgqu48dmb47uep6w3dgbwdnf5jgw83gbeuxg9yi7x444y/pub/pubky.app/posts/003641VSSK0KG";
+    const v1 = v0.replace("/pub/pubky.app/", "/pub/social/v1/");
+    const padded = "\t" + v0 + "\n\u2029";
+    const bom = "\ufeff" + v0 + "\u00a0";
+    const client = await store.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("CREATE SCHEMA tag_identity_upgrade");
+      await client.query("SET LOCAL search_path TO tag_identity_upgrade");
+      await client.query("CREATE TABLE artifact_tags (LIKE public.artifact_tags INCLUDING DEFAULTS)");
+      await client.query("ALTER TABLE artifact_tags DROP COLUMN post_key");
+      await client.query(
+        `INSERT INTO artifact_tags (post_uri, label, approved_by, status) VALUES
+          ($1, 'release', 'op', 'publishing'), ($2, 'release', 'op', 'published'), ($3, 'release', 'op', 'queued')`,
+        [padded, v1, bom],
+      );
+      const migration = await readFile(new URL("./infrastructure/database/migrations/120_artifact_tag_identity.sql", import.meta.url), "utf8");
+      await client.query(migration);
+      // The revoke command needs every source spelling after the merge.
+      const { getArtifactTag } = await import("./bot-kit/publish/publish-store.js");
+      const approval = await getArtifactTag(client, v0, "release");
+      expect((await getArtifactTag(client, padded, "release"))?.id).toBe(approval?.id);
+      expect((await client.query("SELECT approve_artifact_tag($1,'release','op',5) AS inserted", [bom]))
+        .rows[0]?.inserted).toBe(false);
+      expect(approval?.post_uri).toBe(v1);
+      expect(approval?.source_uris.sort()).toEqual([padded, v1, bom].sort());
+      expect(approval?.status).toBe("published");
+      expect((await client.query("SELECT status FROM artifact_tags WHERE post_uri = $1", [padded])).rows[0]?.status).toBe("superseded");
+      await expect(client.query("INSERT INTO artifact_tags (post_uri, label, approved_by) VALUES ($1, 'release','op')", [v0]))
+        .rejects.toThrow(/artifact_tags_active_post_key_label/);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
+
+  it("shares approval and the five-label cap across concurrent aliases, preserving v0 tag targets", async () => {
+    const v0 = "pubky://9o6xrx8wgqu48dmb47uep6w3dgbwdnf5jgw83gbeuxg9yi7x444y/pub/pubky.app/posts/003641VSSK0KG";
+    const v1 = v0.replace("/pub/pubky.app/", "/pub/social/v1/");
+    await store.pool.query("DELETE FROM artifact_tags WHERE post_key = $1", [v0]);
+    try {
+      const opts = { label: "release", approvedBy: "op" };
+      expect((await enqueuePostTag(store, { postUri: v1, ...opts })).inserted).toBe(true);
+      expect((await enqueuePostTag(store, { postUri: v0, ...opts })).inserted).toBe(false);
+      const t = new FakeTransport();
+      const applied = await applyTags({ mode: "artifact", targetUri: v0, labels: [opts.label], approvedBy: "op" },
+        { store, transport: t });
+      const path = t.lastPath;
+      expect(applied.uris).toHaveLength(1);
+      expect((await t.getJson(path)) as object).toHaveProperty("uri", v1);
+      const labels = ["one", "two", "three", "four", "five", "six", "seven", "eight"];
+      const results = await Promise.all(labels.map((label, i) =>
+        enqueuePostTag(store, { postUri: i % 2 === 0 ? v0 : v1, label, approvedBy: "op" })));
+      expect(results.filter(r => r.inserted)).toHaveLength(4);
+      // Inline Bot Kit writes must respect a refused approval too.
+      expect((await applyTags({ mode: "artifact", targetUri: v1, labels: ["nine"], approvedBy: "op" },
+        { store, transport: t })).uris).toEqual([]);
+      const del = vi.fn().mockResolvedValue(undefined);
+      t.deleteJson = del;
+      await revokePostTag(store, t, { postUri: v0, ...opts });
+      expect(del).toHaveBeenCalledWith(path);
+    } finally {
+      await store.pool.query("DELETE FROM artifact_tags WHERE post_key = $1", [v0]);
+    }
   });
 
   it("reaps exhausted artifact tag retry and stale publishing rows (F-N4)", async () => {

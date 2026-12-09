@@ -137,7 +137,6 @@ export async function requeueOne(args: {
     replaceReplyUri = replyUri;
     replacePostId = parsePostUri(replyUri).postId.toUpperCase();
     await args.store.reopenMentionForReplace(key, author, args.botPk, sourceUri);
-    await args.store.supersedePublishForReplace(key);
     const payload = { mentionKey: key, replace_post_id: replacePostId, persona };
     const inserted = await args.store.enqueueWork(key, author, kind, payload);
     if (!inserted) await args.store.mergeWorkPayload(key, payload);

@@ -47,6 +47,7 @@ import {
   claimPendingArtifactTag as claimPendingArtifactTagSql,
   claimPendingTags as claimPendingTagsSql,
   claimPublish as claimPublishSql,
+  holdPublish as holdPublishSql,
   clearFailFirst as clearFailFirstSql,
   failExhaustedArtifactTags as failExhaustedArtifactTagsSql,
   failExhaustedPublishes as failExhaustedPublishesSql,
@@ -70,7 +71,9 @@ import {
   supersedePublishForReplace as supersedePublishForReplaceSql,
   reserveWriteTarget as reserveWriteTargetSql,
   deferForWriterEpoch as deferForWriterEpochSql,
+  type LockedArtifactTag,
   type PublishClaimRow,
+  type CollectionQueue,
   type PublishStore,
 } from "./bot-kit/publish/publish-store.js";
 import {
@@ -180,6 +183,7 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
        VALUES ($1, 'processing', $2, $3, $4, NULL, NULL, FALSE, NULL)
        ON CONFLICT (mention_key) DO UPDATE
          SET status = 'processing',
+             publisher_tracks_reply = FALSE,
              author = EXCLUDED.author,
              source_uri = COALESCE(EXCLUDED.source_uri, handled_mentions.source_uri),
              skip_reason = NULL,
@@ -207,30 +211,53 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
    * so reason/publish can overwrite the existing reply.
    */
   async reopenMentionForReplace(mentionKey: string, author: string, botId: string, sourceUri?: string): Promise<void> {
-    const r = await this.pool.query(
-      `INSERT INTO handled_mentions (mention_key, status, author, bot_id, source_uri, skip_reason, fallback_reason, notice_suppressed, quota_notice)
-       VALUES ($1, 'processing', $2, $3, $4, NULL, NULL, FALSE, NULL)
-       ON CONFLICT (mention_key) DO UPDATE
-         SET status = 'processing',
-             author = EXCLUDED.author,
-             source_uri = COALESCE(EXCLUDED.source_uri, handled_mentions.source_uri),
-             skip_reason = NULL,
-             fallback_reason = NULL,
-             notice_suppressed = FALSE,
-             quota_notice = NULL,
-             updated_at = now()
-         WHERE handled_mentions.bot_id = EXCLUDED.bot_id
-       RETURNING mention_key`,
-      [mentionKey, author, botId, sourceUri ?? null],
-    );
-    if (r.rowCount === 0) {
-      const existing = await this.pool.query<{ bot_id: string | null }>(
-        "SELECT bot_id FROM handled_mentions WHERE mention_key = $1",
-        [mentionKey],
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await supersedePublishForReplaceSql(client, mentionKey);
+      const r = await client.query(
+        `INSERT INTO handled_mentions (mention_key, status, author, bot_id, source_uri, skip_reason, fallback_reason, notice_suppressed, quota_notice)
+         VALUES ($1, 'processing', $2, $3, $4, NULL, NULL, FALSE, NULL)
+         ON CONFLICT (mention_key) DO UPDATE
+           SET status = 'processing',
+               author = EXCLUDED.author,
+               source_uri = COALESCE(EXCLUDED.source_uri, handled_mentions.source_uri),
+               skip_reason = NULL,
+               fallback_reason = NULL,
+               notice_suppressed = FALSE,
+               quota_notice = NULL,
+               updated_at = now()
+           WHERE handled_mentions.bot_id = EXCLUDED.bot_id
+         RETURNING mention_key`,
+        [mentionKey, author, botId, sourceUri ?? null],
       );
-      if (existing.rows[0]?.bot_id && existing.rows[0].bot_id !== botId) {
-        throw new Error("refusing to replace a mention handled by a historical Jeb identity");
-      }
+      if (r.rowCount === 0) throw new Error("refusing to replace a mention handled by a historical Jeb identity");
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async withCollectionUpdate<T>(mentionKey: string, run: (queue: CollectionQueue) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [mentionKey]);
+      const result = await run({
+        getPublishRequestPostId: (key) => getPublishRequestPostIdSql(client, key),
+        supersedePublishForReplace: (key) => supersedePublishForReplaceSql(client, key),
+        insertPublishRequest: (row) => insertPublishRequestSql(client, row),
+      });
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
     }
   }
 
@@ -593,8 +620,8 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     await deferForWriterEpochSql(this.ingestDb(), queue, id, attempts, backoffMs);
   }
 
-  async reserveWriteTarget(id: number, attempt: number, target: NonNullable<PublishClaimRow["write_target"]>) {
-    return reserveWriteTargetSql(this.ingestDb(), id, attempt, target);
+  async reserveWriteTarget(id: number, attempt: number, target: NonNullable<PublishClaimRow["write_target"]>, previous?: NonNullable<PublishClaimRow["write_target"]>) {
+    return reserveWriteTargetSql(this.ingestDb(), id, attempt, target, previous);
   }
 
   async getPublishRequestPostId(mentionKey: string): Promise<string | null> {
@@ -625,8 +652,12 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     return failExhaustedArtifactTagsSql(this.ingestDb(), maxAttempts, staleMs);
   }
 
-  async markPublishDone(id: number): Promise<void> {
-    await markPublishDoneSql(this.ingestDb(), id);
+  async holdPublish(id: number, attempt: number, reason: string): Promise<void> {
+    await holdPublishSql(this.ingestDb(), id, attempt, reason);
+  }
+
+  async markPublishDone(id: number, result?: { attempt: number; replyUri: string }): Promise<void> {
+    await markPublishDoneSql(this.ingestDb(), id, result);
   }
 
   async mergeEvidencePhaseMs(evidenceId: number | null, patch: Record<string, number>): Promise<void> {
@@ -746,15 +777,41 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     await recordTagEventSql(this.ingestDb(), event);
   }
 
-  async getArtifactTag(
-    postUri: string,
-    label: string,
-  ): Promise<{ id: number; status: string; tag_uri: string | null } | null> {
+  async getArtifactTag(postUri: string, label: string) {
     return getArtifactTagSql(this.ingestDb(), postUri, label);
   }
 
   async markArtifactTagRevoked(id: number): Promise<void> {
     await markArtifactTagRevokedSql(this.ingestDb(), id);
+  }
+
+  /** Serialize PUT and DELETE across processes, including CLI writers. Use the
+   * same connection for all state changes; revoking survives a network error. */
+  async withArtifactTag<T>(postUri: string, label: string, run: (tag: LockedArtifactTag | null) => Promise<T>): Promise<T> {
+    const key = postIdentityKey(postUri);
+    const client = await this.pool.connect();
+    let unlocked = false;
+    try {
+      await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [key]);
+      try {
+        const row = await getArtifactTagSql(client, postUri, label);
+        return await run(row && {
+          ...row,
+          switchOn: (name) => switchOnSql(client, name),
+          personaSwitchOn: (personaId, stage) => personaSwitchOnSql(client, personaId, stage),
+          markPublished: (uri) => markArtifactTagDoneSql(client, row.id, uri),
+          beginRevocation: async () => {
+            await client.query("UPDATE artifact_tags SET status = 'revoking', updated_at = now() WHERE id = $1", [row.id]);
+          },
+          finishRevocation: () => markArtifactTagRevokedSql(client, row.id),
+        });
+      } finally {
+        await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [key]);
+        unlocked = true;
+      }
+    } finally {
+      client.release(!unlocked);
+    }
   }
 
   async markSelfTagsDone(replyUri: string, tagUris: string[]): Promise<void> {

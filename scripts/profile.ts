@@ -32,7 +32,7 @@ import {
 } from "../src/profile.js";
 import { loadRuntimePersona } from "../src/personas/runtime.js";
 import { assertUploadBytesClean, describeMedia, ownMediaReference, planMediaUpload, putMedia, type MediaUpload } from "../src/upload.js";
-import { configuredWriterEpoch } from "../src/bot-kit/publish/writer-epoch.js";
+import { writerConfigFromEnv } from "../src/writer-config.js";
 import { assertOutboundClean } from "../src/outbound-gate.js";
 import { envSwitchOn } from "../src/switches.js";
 
@@ -78,7 +78,8 @@ async function main(): Promise<void> {
         : persona.snapshot.binding.identity.policy_url,
     requested: howIWorkRequested,
   });
-  const epoch = configuredWriterEpoch();
+  const writerConfig = writerConfigFromEnv();
+  const epoch = writerConfig.writerEpoch;
   const imageUri = flagValue("--image-uri", "an existing public file URI under the bot key");
   if (imagePath && imageUri) throw new Error("use --image or --image-uri, not both");
   const keptImage = imageUri ? ownMediaReference(imageUri, botPk) : null;
@@ -129,6 +130,7 @@ async function main(): Promise<void> {
     homeserverPk: process.env.JEB_HOMESERVER?.trim() ?? "",
     signupToken: process.env.JEB_SIGNUP_TOKEN?.trim() || undefined,
     testnet: process.env.JEB_TESTNET === "1",
+    ...writerConfig,
   });
   if (await getWriterEpoch(transport) !== epoch) throw new Error("writer epoch changed before publishing profile");
   if (epoch === "v1") {

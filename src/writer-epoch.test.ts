@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildUri, buildUser } from "pubky-social-specs";
-import { configuredWriterEpoch, resolveWriterEpoch, WriterEpochUnavailable } from "./bot-kit/publish/writer-epoch.js";
+import { writerConfigFromEnv } from "./writer-config.js";
+import { resolveWriterEpoch, WriterEpochUnavailable } from "./bot-kit/publish/writer-epoch.js";
 
 const botPk = "9o6xrx8wgqu48dmb47uep6w3dgbwdnf5jgw83gbeuxg9yi7x444y";
 const profile = buildUser(botPk, { name: "Jeb" }).object;
@@ -14,8 +15,8 @@ function nexus(epoch: string) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("the account writer gate", () => {
-  it("rejects unknown configuration", () => {
-    expect(() => configuredWriterEpoch("auto")).toThrow("JEB_WRITER_EPOCH");
+  it.each(["auto", "", "V1"])("rejects invalid writer configuration %j at startup", (value) => {
+    expect(() => writerConfigFromEnv({ JEB_WRITER_EPOCH: value })).toThrow("JEB_WRITER_EPOCH");
   });
 
   it("allows a confirmed v0 owner only after its v1 profile is known absent", async () => {
@@ -24,6 +25,12 @@ describe("the account writer gate", () => {
     await expect(resolveWriterEpoch({ botPk, getJson }, "v0", localNexus)).resolves.toBe("v0");
     expect(getJson).toHaveBeenCalledTimes(1);
     expect(getJson).toHaveBeenCalledWith("/pub/social/v1/profile.json");
+  });
+
+  it("keeps a Nexus HTTP 403 separate from a homeserver session failure", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 403 })));
+    const getJson = async () => { throw missing; };
+    await expect(resolveWriterEpoch({ botPk, getJson }, "v0", localNexus)).rejects.toMatchObject({ sessionAuthRequired: false });
   });
 
   it("requires both the completed private flag and a matching index for v1", async () => {

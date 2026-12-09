@@ -27,6 +27,17 @@ describe("Social v1 operator writes", () => {
     expect(actual.links?.[0].url).toContain(`/post/${owner}/${id}`);
   });
 
+  it("deletes the original v0 SDK tag for a whitespace-padded historical approval", async () => {
+    const transport = { botPk: owner, writerEpoch: async () => "v0", putJson: vi.fn(), deleteJson: vi.fn() };
+    const t = transport as unknown as Transport;
+    const { PubkySpecsBuilder } = await import("pubky-app-specs");
+    const historical = new PubkySpecsBuilder(owner).createTag("\t" + v0 + "\n", "release");
+    await deleteArtifactTag(t, "\t" + v0 + "\n", "release");
+    // A pending legacy approval containing a BOM must also be revocable.
+    await deleteArtifactTag(t, "\ufeff" + v0 + "\u00a0", "release");
+    expect(transport.deleteJson.mock.calls).toEqual([[historical.meta.path], [historical.meta.path]]);
+  });
+
   it("a migrated tag's two target spellings resolve to one indexed tag for apply and revoke", async () => {
     const transport = { botPk: owner, writerEpoch: async () => "v1", putJson: vi.fn(), deleteJson: vi.fn() };
     const t = transport as unknown as Transport;

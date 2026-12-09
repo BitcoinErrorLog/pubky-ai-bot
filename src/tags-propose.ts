@@ -11,6 +11,7 @@ import {
 import { applyTags, deriveCategories } from "./reply-tags.js";
 import { SCOUT_TOOLS } from "./intent.js";
 import { envSwitchOn } from "./switches.js";
+import { CITED_POST_URI } from "./links.js";
 import { log } from "./log.js";
 
 const REPLY_ONLY = new Set(["answer", "declined", "summary"]);
@@ -22,10 +23,8 @@ function canonicalPostUri(author: string, postId: string): string {
 
 export function explicitInteractionUrisFromAnswer(answerContent: string): string[] {
   const cited = new Set<string>();
-  for (const match of answerContent.matchAll(
-    /pubky:\/\/([a-z0-9]{52})\/pub\/(?:pubky\.app|social\/v1)\/posts\/([A-Z0-9]{13})(?![A-Z0-9/?#])/gi,
-  )) {
-    cited.add(match[0]);
+  for (const [, author, root, postId] of answerContent.matchAll(CITED_POST_URI)) {
+    cited.add(`pubky://${author}/pub/${root}/posts/${postId.toUpperCase()}`);
   }
   for (const match of answerContent.matchAll(
     /https?:\/\/[^\s)]+\/post\/([a-z0-9]{52})\/([A-Z0-9]{13})/gi,

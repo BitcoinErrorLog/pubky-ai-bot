@@ -9,8 +9,8 @@ import {
   getWriterEpoch,
   type Transport,
 } from "./homeserver.js";
-import { WriterEpochUnavailable } from "./writer-epoch.js";
-import { prepareWrite, writePrepared, type PostWrite, type WriteTarget } from "./post-write.js";
+import { WriterEpochUnavailable, type WriterEpoch } from "./writer-epoch.js";
+import { PublishReconciliationRequired, prepareWrite, writePrepared, type PostWrite, type WriteTarget } from "./post-write.js";
 import { log, withMention } from "../log.js";
 import { classifyAuthFailure, isAuthError, PublisherAuthError } from "../security/auth-error.js";
 import { scanForSecrets, SECRET_DECLINE_REPLY } from "../security/secret-scrub.js";
@@ -24,7 +24,7 @@ import {
   type CollectionLayout,
   type StandalonePostKind,
 } from "./post.js";
-import { ARTIFACT_TAG_UNANSWERED_BACKOFF_MS, getPublishRequestPostId, type PublishStore, type Queryable } from "./publish-store.js";
+import { ARTIFACT_TAG_UNANSWERED_BACKOFF_MS, getPublishRequestPostId, type LockedArtifactTag, type PublishStore, type Queryable } from "./publish-store.js";
 import { requireValidPersistedPostId, reuseValidPersistedPostId } from "./persisted-post-id.js";
 import {
   autoArtifactSourceMention,
@@ -47,7 +47,8 @@ export type PublishGateConfig = {
 
 export type PublishLoopConfig = PublishGateConfig & {
   databaseUrl: string;
-  nexusUrl?: string;
+  nexusUrl: string;
+  writerEpoch: WriterEpoch;
   secretKeyHex?: string;
   homeserverPk?: string;
   signupToken?: string;
@@ -82,7 +83,7 @@ export type PublishHooks = {
     labels: string[],
     opts?: { stopping?: () => boolean },
   ) => Promise<string[]>;
-  putArtifactTag: (transport: Transport, postUri: string, label: string) => Promise<string>;
+  putArtifactTag: (transport: Transport, postUri: string, label: string, beforePut?: () => Promise<void>) => Promise<string>;
   deleteArtifactTag: (transport: Transport, postUri: string, label: string) => Promise<string>;
   isArtifactTagLabel: (label: string) => boolean;
   tagMaxAttempts: number;
@@ -104,7 +105,7 @@ export type PublishHooks = {
   weeklyOriginExists?: (mentionKey: string) => Promise<boolean>;
   validatePersonaSnapshot?: (snapshot: unknown) => boolean;
   /** Publishing persona `global` OR stage switch; ORed with the fleet gates. */
-  personaSwitchOn?: (stage: "replies" | "tags") => Promise<boolean>;
+  personaSwitchOn?: (stage: "replies" | "tags", locked?: Pick<LockedArtifactTag, "personaSwitchOn">) => Promise<boolean>;
 };
 
 export type TagOneOptions = {
@@ -283,21 +284,23 @@ export async function enqueueCollectionUpsert(
   const built = buildCollectionPost(opts.botPk ?? "a".repeat(52), opts);
   const title = opts.title.trim();
   const mentionKey = collectionMentionKey(title);
-  const persisted = await store.getPublishRequestPostId(mentionKey);
-  const postId = reuseValidPersistedPostId(persisted, built.id);
-  await store.supersedePublishForReplace(mentionKey);
-  const inserted = await store.insertPublishRequest({
-    mentionKey,
-    parentUri: mentionKey,
-    content: built.content,
-    evidenceId: null,
-    standalone: true,
-    postKind: "collection",
-    collectionId: title,
-    approvedBy,
-    replacePostId: postId,
+  return store.withCollectionUpdate(mentionKey, async (queue) => {
+    const persisted = await queue.getPublishRequestPostId(mentionKey);
+    const postId = reuseValidPersistedPostId(persisted, built.id);
+    await queue.supersedePublishForReplace(mentionKey);
+    const inserted = await queue.insertPublishRequest({
+      mentionKey,
+      parentUri: mentionKey,
+      content: built.content,
+      evidenceId: null,
+      standalone: true,
+      postKind: "collection",
+      collectionId: title,
+      approvedBy,
+      replacePostId: postId,
+    });
+    return { mentionKey, postId, inserted, content: built.content };
   });
-  return { mentionKey, postId, inserted, content: built.content };
 }
 
 /**
@@ -323,43 +326,26 @@ export async function enqueuePostTag(
   return { inserted };
 }
 
-/**
- * Operator revoke: mark the approval row `revoked` first, then DELETE the
- * homeserver tag (bot keyspace). Mark-before-delete so a concurrent
- * publisher `done` either loses (rollback DELETE fires) or wins and is
- * followed by this DELETE. Last-writer-wins vs a concurrent publisher PUT:
- * `markArtifactTagDone` only succeeds while status is `publishing`, and a
- * lost race deletes the just-PUT tag and keeps `revoked`. Revoke of an
- * already-published tag is the normal case. Refuses when no approval row
- * exists (no `--force`; apply the tag first, then revoke).
- */
+/** Persist the operator's intent before deleting. Retrying a revoking row
+ * completes the same deletion, including aliases used by older v0 approvals. */
 export async function revokePostTag(
   store: PublishStore,
   transport: Transport,
   opts: { postUri: string; label: string; approvedBy: string },
   hooks: Pick<PublishHooks, "isArtifactTagLabel" | "deleteArtifactTag">,
 ): Promise<void> {
-  const { author, postId } = parsePostUri(opts.postUri);
+  parsePostUri(opts.postUri);
   const approvedBy = opts.approvedBy.trim();
   if (!approvedBy) throw new Error("approvedBy is required");
   if (!hooks.isArtifactTagLabel(opts.label)) {
     throw new Error(`invalid tag label: ${JSON.stringify(opts.label)}`);
   }
-  const targets = [
-    `pubky://${author}/pub/pubky.app/posts/${postId}`,
-    `pubky://${author}/pub/social/v1/posts/${postId}`,
-  ];
-  const approved: Array<{ id: number; target: string }> = [];
-  for (const target of targets) {
-    const row = await store.getArtifactTag(target, opts.label);
-    if (row && !approved.some((entry) => entry.id === row.id)) approved.push({ id: row.id, target });
-  }
-  if (!approved.length) {
-    log.warn({ uri: opts.postUri, label: opts.label, by: approvedBy }, "artifact tag revoke refused: no approval row");
-    throw new Error("no artifact tag approval row to revoke; apply the tag first, then revoke");
-  }
-  for (const row of approved) await store.markArtifactTagRevoked(row.id);
-  for (const row of approved) await hooks.deleteArtifactTag(transport, row.target, opts.label);
+  await store.withArtifactTag(opts.postUri, opts.label, async (tag) => {
+    if (!tag) throw new Error("no artifact tag approval row to revoke; apply the tag first, then revoke");
+    await tag.beginRevocation();
+    for (const target of tag.source_uris) await hooks.deleteArtifactTag(transport, target, opts.label);
+    await tag.finishRevocation();
+  });
   log.info({ uri: opts.postUri, label: opts.label, by: approvedBy }, "artifact tag revoked");
 }
 
@@ -520,24 +506,17 @@ export async function applyArtifactTagOne(
     log.warn({ event: "security_event", rules, uri: row.post_uri, label: row.label }, "secret-scrubber dropped outbound artifact tag");
     return;
   }
-  const uri = await hooks.putArtifactTag(transport, row.post_uri, row.label);
-  const done = await store.markArtifactTagDone(row.id, uri);
-  if (done === 0) {
-    const current = await store.getArtifactTag(row.post_uri, row.label);
-    if (current?.status === "revoked") {
-      try {
-        await hooks.deleteArtifactTag(transport, row.post_uri, row.label);
-        log.info({ uri: row.post_uri, label: row.label }, "artifact tag PUT rolled back; row stayed revoked");
-      } catch (e) {
-        log.warn(
-          { uri: row.post_uri, label: row.label, err: String(e) },
-          "artifact tag rollback DELETE failed; row stayed revoked",
-        );
-      }
-    }
-    return;
-  }
-  log.info({ uri: row.post_uri, label: row.label }, "artifact tag published");
+  await store.withArtifactTag(row.post_uri, row.label, async (tag) => {
+    if (!tag || tag.id !== row.id || tag.status !== "publishing") return;
+    const checkGates = async () => {
+      if (await repliesBlocked(tag, cfg, hooks.envSwitchOn)) throw new TagsBlockedError("replies switch on");
+      if (await proactiveBlocked(tag, cfg, hooks.envSwitchOn)) throw new TagsBlockedError("proactive switch on");
+      if (await hooks.personaSwitchOn?.("tags", tag)) throw new TagsBlockedError("persona tags switch on");
+    };
+    await checkGates();
+    const uri = await hooks.putArtifactTag(transport, tag.post_uri, row.label, checkGates);
+    if (await tag.markPublished(uri)) log.info({ uri: tag.post_uri, label: row.label }, "artifact tag published");
+  });
 }
 
 export async function publishOne(
@@ -547,6 +526,8 @@ export async function publishOne(
   row: {
     write_target?: WriteTarget | null;
     reconcile_only?: boolean;
+    check_history?: boolean;
+    resume_migration?: boolean;
     id: number;
     mention_key: string;
     parent_uri: string;
@@ -685,46 +666,33 @@ export async function publishOne(
     }
   };
   const epoch = await withSession(() => getWriterEpoch(transport));
-  if (!standalone && !replaceId && !row.write_target) {
+  if (!standalone && !replaceId && !row.write_target && row.check_history !== false) {
     const found = await withSession(() => existingReply(transport, row.parent_uri, epoch));
     if (found) {
-      const claimed = await store.get(row.mention_key);
-      await store.mark(row.mention_key, "published", { replyUri: found, rootUri: claimed?.root_uri ?? undefined });
-      await store.markPublishDone(row.id);
+      await store.markPublishDone(row.id, { attempt: row.attempts, replyUri: found });
       return;
     }
   }
 
-  if ((await repliesBlocked(store, cfg, hooks.envSwitchOn)) || (await personaStageBlocked(hooks, "replies"))) {
-    throw new Error("replies switch on");
-  }
   const weeklyRow = standalone && (row.approved_by ?? "").trim() === "weekly";
-  if (weeklyRow && (await weeklyBlocked(store, cfg, hooks.envSwitchOn))) {
-    throw new Error("weekly switch on");
-  }
-  if (standalone && !weeklyRow && (await proactiveBlocked(store, cfg, hooks.envSwitchOn))) {
-    throw new Error("proactive switch on");
-  }
-  if (standalone && row.post_kind === "collection" && (await collectionsBlocked(store, cfg, hooks.envSwitchOn))) {
-    throw new Error("collections switch on");
-  }
-
-  if (row.fail_first_attempt && row.attempts <= 1) {
-    await store.clearFailFirst(row.id);
-    throw new Error("fail_first_attempt");
-  }
-
-  if ((await repliesBlocked(store, cfg, hooks.envSwitchOn)) || (await personaStageBlocked(hooks, "replies"))) {
-    throw new Error("replies switch on");
-  }
-  if (weeklyRow && (await weeklyBlocked(store, cfg, hooks.envSwitchOn))) {
-    throw new Error("weekly switch on");
-  }
-  if (standalone && !weeklyRow && (await proactiveBlocked(store, cfg, hooks.envSwitchOn))) {
-    throw new Error("proactive switch on");
-  }
-  if (standalone && row.post_kind === "collection" && (await collectionsBlocked(store, cfg, hooks.envSwitchOn))) {
-    throw new Error("collections switch on");
+  const checkWriteSwitches = async () => {
+    if ((await repliesBlocked(store, cfg, hooks.envSwitchOn)) || (await personaStageBlocked(hooks, "replies"))) {
+      throw new Error("replies switch on");
+    }
+    if (weeklyRow && (await weeklyBlocked(store, cfg, hooks.envSwitchOn))) throw new Error("weekly switch on");
+    if (standalone && !weeklyRow && (await proactiveBlocked(store, cfg, hooks.envSwitchOn))) throw new Error("proactive switch on");
+    if (standalone && row.post_kind === "collection" && (await collectionsBlocked(store, cfg, hooks.envSwitchOn))) {
+      throw new Error("collections switch on");
+    }
+  };
+  if (!row.reconcile_only) {
+    await checkWriteSwitches();
+    if (row.fail_first_attempt && row.attempts <= 1) {
+      await store.clearFailFirst(row.id);
+      throw new Error("fail_first_attempt");
+    }
+  } else if (!row.write_target) {
+    throw new Error("publish attempts exhausted without a matching stored post");
   }
 
   // Outbound gate: the LAST check before the PUT (value-matched secret
@@ -779,13 +747,13 @@ export async function publishOne(
   // Reserve the concrete revision before the first network mutation. Reauth and reclaim use this same target.
   const candidate = row.write_target ?? await withSession(() => prepareWrite(transport, op, epoch));
   const target = row.reconcile_only ? candidate : await store.reserveWriteTarget(row.id, row.attempts, candidate);
-  const published = await withSession(() => writePrepared(transport, op, target, row.reconcile_only));
+  if (!row.reconcile_only) await checkWriteSwitches();
+  const moveUnusedTarget = row.resume_migration
+    ? (next: WriteTarget) => store.reserveWriteTarget(row.id, row.attempts, next, target)
+    : undefined;
+  const published = await withSession(() => writePrepared(transport, op, target, row.reconcile_only, moveUnusedTarget));
   const publishMs = Date.now() - putStarted;
-  const claimed = await store.get(row.mention_key);
-  if (claimed) {
-    await store.mark(row.mention_key, "published", { replyUri: published.uri, rootUri: claimed?.root_uri ?? undefined });
-  }
-  await store.markPublishDone(row.id);
+  await store.markPublishDone(row.id, { attempt: row.attempts, replyUri: published.uri });
   if (standalone) {
     const outboundDeclined = row.scrubbed === true || content === decline;
     if (outboundDeclined) await store.markLinkedDraftDeclined(row.id);
@@ -835,6 +803,7 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
         signupToken: cfg.signupToken,
         testnet: cfg.testnet === true,
         nexusUrl: cfg.nexusUrl,
+        writerEpoch: cfg.writerEpoch,
       });
     } catch (e) {
       const botPk = cfg.botPk || publicBotPk(cfg.secretKeyHex ?? "");
@@ -852,6 +821,7 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
     cfg.port && Number.isFinite(cfg.port)
       ? deps.listenHealth(cfg.port + 2, () => Date.now(), cfg.bind, () => ({
           publisher_auth: authFailed ? "failed" : "ok",
+          writer_epoch: epochPaused ? "paused" : nextEpochProbeAt ? "confirmed" : "checking",
         }))
       : null;
   // The publish process is the only one that holds secret env, so it alone
@@ -864,18 +834,27 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
 
   const stopping = () => stopped;
 
+  const renewSession = async (): Promise<boolean> => {
+    try {
+      await transport.reauth();
+      authFailed = false;
+      nextEpochProbeAt = 0;
+      return true;
+    } catch (error) {
+      if (!authFailed) {
+        hooks.incrementAuthFailed();
+        log.error({ reason: classifyAuthFailure(error, transport.botPk) }, "publisher reauthentication failed");
+      }
+      authFailed = true;
+      return false;
+    }
+  };
+
   const tick = (): void => {
     if (stopped) return;
     tickInFlight = (async () => {
       try {
-        if (authFailed) {
-          try {
-            await transport.reauth();
-            authFailed = false;
-          } catch {
-            /* stay paused */
-          }
-        } else {
+        if (!authFailed || await renewSession()) {
           // Bound idle polling. Active writes still verify the account immediately before the PUT.
           if (Date.now() >= nextEpochProbeAt) {
             await getWriterEpoch(transport);
@@ -896,7 +875,10 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
                 await store.deferForWriterEpoch("publish", row.id, row.attempts, WRITER_EPOCH_PROBE_MS);
                 throw e;
               }
-              if (e instanceof PublisherAuthError) {
+              if (e instanceof PublishReconciliationRequired) {
+                await store.holdPublish(row.id, row.attempts, e.message);
+                log.warn({ request_id: row.id, err: e.message }, "publish held for operator reconciliation");
+              } else if (e instanceof PublisherAuthError) {
                 authFailed = true;
                 hooks.incrementAuthFailed();
                 log.error({ reason: classifyAuthFailure(e, transport.botPk), mention_key: row.mention_key }, "publisher auth failed");
@@ -963,15 +945,12 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
           if (!epochPaused) log.warn({ err: error.message }, "writer epoch unavailable; pausing publish and tag queues");
           epochPaused = true;
           nextEpochProbeAt = 0;
-          const cause = error.cause as { data?: { statusCode?: number } } | undefined;
-          if (isAuthError(cause) || cause?.data?.statusCode === 401 || cause?.data?.statusCode === 403) {
-            try { await transport.reauth(); } catch { /* Probe again after the backoff. */ }
-          }
+          if (error.sessionAuthRequired) await renewSession();
         }
       }
     })();
     void tickInFlight.then(() => {
-      if (!stopped) timer = setTimeout(tick, epochPaused ? WRITER_EPOCH_PROBE_MS : PUBLISH_TICK_MS);
+      if (!stopped) timer = setTimeout(tick, epochPaused || authFailed ? WRITER_EPOCH_PROBE_MS : PUBLISH_TICK_MS);
     });
   };
   tick();

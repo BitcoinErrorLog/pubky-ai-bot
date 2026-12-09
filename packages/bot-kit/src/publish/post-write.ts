@@ -24,6 +24,8 @@ export type WriteTarget = {
   before: string | null;
   digest: string;
 };
+export class PublishReconciliationRequired extends Error {}
+
 export type PostHead = { path: string; json: Record<string, unknown>; body?: Uint8Array };
 type PreparedPost = Published & { body?: Uint8Array };
 
@@ -36,6 +38,17 @@ const fingerprint = (json: unknown): string => {
   return createHash("sha256").update(JSON.stringify(json, sort)).digest("hex");
 };
 
+// v0 WASM bindings differ on whether empty optional fields are absent, null or undefined.
+function legacyFields(value: unknown): unknown {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([k, v]) =>
+    v != null || (k !== "embed" && k !== "attachments" && k !== "parent")));
+}
+
+function matchesLegacy(stored: unknown, expected: unknown): boolean {
+  return isDeepStrictEqual(legacyFields(stored), legacyFields(expected));
+}
+
 async function readMaybe(t: Transport, path: string): Promise<unknown> {
   try {
     return await t.getJson(path);
@@ -45,7 +58,7 @@ async function readMaybe(t: Transport, path: string): Promise<unknown> {
   }
 }
 
-async function readVersion(t: Transport, path: string): Promise<PostHead | null> {
+async function readVersion(t: Transport, path: string, migrating = false): Promise<PostHead | null> {
   if (!t.getBytes) {
     const json = await readMaybe(t, path);
     if (json == null) return null;
@@ -58,7 +71,11 @@ async function readVersion(t: Transport, path: string): Promise<PostHead | null>
     if (isStorageNotFound(error)) return null;
     throw error;
   }
-  return { path, json: JSON.parse(new TextDecoder().decode(body)), body };
+  try { return { path, json: JSON.parse(new TextDecoder().decode(body)), body }; }
+  catch (error) {
+    if (migrating) throw new PublishReconciliationRequired(`cannot decode migrated revision: ${path}`);
+    throw error;
+  }
 }
 
 function decodeHead(owner: string, head: PostHead): Post {
@@ -200,8 +217,7 @@ async function matchesMigratedPost(t: Transport, op: PostWrite, stored: Post): P
   return isDeepStrictEqual(stored, expected);
 }
 
-export async function prepareWrite(t: Transport, op: PostWrite, epoch: WriterEpoch): Promise<WriteTarget> {
-  const id = op.id ?? allocateUniquePostId();
+export async function prepareWrite(t: Transport, op: PostWrite, epoch: WriterEpoch, id = op.id ?? allocateUniquePostId()): Promise<WriteTarget> {
   let editId = id;
   let base: PostHead | null = null;
   const legacyPath = `/pub/pubky.app/posts/${id}`;
@@ -225,7 +241,7 @@ export async function prepareWrite(t: Transport, op: PostWrite, epoch: WriterEpo
         editId = editPost(t.botPk, baseUrl, intended).editId;
       }
     } else if (op.id && ((op.type === "reply" || (op.type === "standalone" && op.edit)) || await readMaybe(t, legacyPath) != null)) {
-      throw new Error("existing post has no migrated v1 head; reconcile before publishing");
+      throw new PublishReconciliationRequired("existing post has no migrated v1 head; reconcile before publishing");
     }
   } else {
     before = await readMaybe(t, legacyPath);
@@ -235,13 +251,15 @@ export async function prepareWrite(t: Transport, op: PostWrite, epoch: WriterEpo
     }
   }
   const pub = build(t, op, { epoch, id, editId }, base);
-  if (before != null && !isDeepStrictEqual(before, pub.json) && (!op.id || (op.type === "standalone" && !op.edit))) {
+  if (before != null && !matchesLegacy(before, pub.json) && (!op.id || (op.type === "standalone" && !op.edit))) {
     throw new Error("reserved post id is already in use");
   }
-  return { owner: t.botPk, epoch, id, editId, base: base?.path ?? null, before: before == null ? null : fingerprint(before), digest: pub.body ? createHash("sha256").update(pub.body).digest("hex") : fingerprint(pub.json) };
+  return { owner: t.botPk, epoch, id, editId, base: base?.path ?? null, before: before == null ? null : fingerprint(legacyFields(before)), digest: pub.body ? createHash("sha256").update(pub.body).digest("hex") : fingerprint(legacyFields(pub.json)) };
 }
 
-export async function writePrepared(t: Transport, op: PostWrite, target: WriteTarget, verifyOnly = false): Promise<Published> {
+export async function writePrepared(t: Transport, op: PostWrite, target: WriteTarget, verifyOnly = false,
+  moveUnusedTarget?: (target: WriteTarget) => Promise<WriteTarget>,
+): Promise<Published> {
   if (target.owner !== t.botPk || (target.epoch !== "v0" && target.epoch !== "v1")) throw new Error("invalid publish identity or epoch");
   const epoch = await getWriterEpoch(t);
   let base: PostHead | null = null;
@@ -253,7 +271,7 @@ export async function writePrepared(t: Transport, op: PostWrite, target: WriteTa
     if (!base) throw new Error("publish base version disappeared");
   }
   const pub = build(t, op, target, base);
-  const digest = pub.body ? createHash("sha256").update(pub.body).digest("hex") : fingerprint(pub.json);
+  const digest = pub.body ? createHash("sha256").update(pub.body).digest("hex") : fingerprint(legacyFields(pub.json));
   if (digest !== target.digest) throw new Error("prepared publish no longer matches the approved content");
   const version = target.epoch === "v1" ? await readVersion(t, pub.path) : null;
   const there = target.epoch === "v1" ? version?.json : await readMaybe(t, pub.path);
@@ -261,21 +279,32 @@ export async function writePrepared(t: Transport, op: PostWrite, target: WriteTa
     if (epoch === "v1" && target.epoch === "v0") {
       // The official migration writes the original revision at <id>/<id>.json. A later edit
       // must neither hide a successful migration nor make an unrelated initial write look successful.
-      const migrated = await readVersion(t, `/pub/social/v1/posts/${target.id}/${target.id}.json`);
-      if (migrated && (there == null || isDeepStrictEqual(there, pub.json))) {
-        const content = decodeHead(t.botPk, migrated);
+      const migrated = await readVersion(t, `/pub/social/v1/posts/${target.id}/${target.id}.json`, true);
+      if (migrated && (there == null || matchesLegacy(there, pub.json))) {
+        let content: Post;
+        try { content = decodeHead(t.botPk, migrated); }
+        catch { throw new PublishReconciliationRequired(`cannot decode migrated revision: ${migrated.path}`); }
         if (await matchesMigratedPost(t, op, content)) {
           return { path: migrated.path, uri: buildUri(t.botPk, "post", target.id), json: migrated.json };
         }
       }
+      // An operator may resume a held NEW post, under the very same id, after draining old writers.
+      // Never turn a missing replacement, a private draft or an unreadable object into a fresh reply.
+      if (!verifyOnly && moveUnusedTarget && target.before === null && there == null && !migrated &&
+          !(op.type === "reply" && op.id) && !(op.type === "standalone" && op.edit) &&
+          t.listPostVersions && !(await t.listPostVersions(target.id)).length &&
+          !(await t.listPostVersions(target.id, "private")).length) {
+        const candidate = await prepareWrite(t, op, epoch, target.id);
+        if (!candidate.base) return writePrepared(t, op, await moveUnusedTarget(candidate));
+      }
     }
-    throw new Error("writer epoch changed with a pending publish; reconcile the prepared write");
+    throw new PublishReconciliationRequired("writer epoch changed with a pending publish; reconcile the prepared write");
   }
   const matches = (stored: PostHead) => {
     const encoded = encodeObject(`pubky://${t.botPk}${stored.path}`, decodeHead(t.botPk, stored));
     return pub.body !== undefined && Buffer.from(encoded).equals(pub.body);
   };
-  if (version ? matches(version) : isDeepStrictEqual(there, pub.json)) return pub;
+  if (version ? matches(version) : matchesLegacy(there, pub.json)) return pub;
   // A worker can die after its final allowed PUT. Its successor only verifies that write.
   if (verifyOnly) throw new Error("publish attempts exhausted without a matching stored post");
   if (target.epoch === "v1") {
@@ -288,7 +317,7 @@ export async function writePrepared(t: Transport, op: PostWrite, target: WriteTa
       const at = parseUri(`pubky://${t.botPk}${path}`);
       return at.kind === "post" && at.editId === target.editId;
     })) throw new Error("prepared revision id is already used in the private tree");
-  } else if ((there == null ? null : fingerprint(there)) !== target.before) {
+  } else if ((there == null ? null : fingerprint(legacyFields(there))) !== target.before && (there == null ? null : fingerprint(there)) !== target.before) {
     throw new Error("legacy post changed before publish");
   }
   if (pub.body && t.getBytes) await t.putBytes(pub.path, pub.body);
@@ -296,7 +325,7 @@ export async function writePrepared(t: Transport, op: PostWrite, target: WriteTa
   if (target.epoch === "v1") {
     const stored = await readVersion(t, pub.path);
     if (!stored || !matches(stored)) throw new Error("published version did not match readback");
-  } else if (!isDeepStrictEqual(await t.getJson(pub.path), pub.json)) {
+  } else if (!matchesLegacy(await t.getJson(pub.path), pub.json)) {
     throw new Error("published post did not match readback");
   }
   return pub;
