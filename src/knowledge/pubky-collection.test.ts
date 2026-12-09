@@ -47,7 +47,10 @@ function entry(port: number, extra?: Partial<SourceEntry>): SourceEntry {
   };
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 describe("Social v1 collection ingest", () => {
   const collectionId = "0035HNW0W7TTG";
@@ -63,9 +66,13 @@ describe("Social v1 collection ingest", () => {
   }
 
   it("reads a migrated collection through its legacy manifest URI and cites each article once", async () => {
+    vi.stubEnv("JEB_APP_URL", "https://pubky.app");
     const pages = new Map([
-      [collectionId, migratedPost("collection", collectionId, { name: "Articles", description: null,
-        items: [{ uri: social(articleId) }, { uri: legacy(articleId) }, { uri: legacy(otherId) }] })],
+      [collectionId, migratedPost("collection", collectionId, {
+        name: "Articles",
+        description: null,
+        items: [{ uri: social(articleId) }, { uri: legacy(articleId) }, { uri: legacy(otherId) }],
+      })],
       [articleId, migratedPost("long", articleId, { title: "First", body: "Stored article.", cover_image: null })],
       [otherId, JSON.parse(post("long", otherId, "Legacy plain text."))],
     ]);

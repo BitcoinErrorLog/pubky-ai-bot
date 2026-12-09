@@ -83,6 +83,8 @@ npm test
 npm run build && npm run build:contract
 ```
 
+To reproduce the staging reply test, publish a fresh mention from a second v1 test account. Use a dedicated loopback PostgreSQL database named `jeb_social_stage_<name>`. Set `DATABASE_URL`, `JEB_NEXUS_URL`, `JEB_HOMESERVER`, `JEB_BOT_PK` and `JEB_WRITER_EPOCH` for the staging bot. After building, run `node tests/staging/jeb-social-restart.mjs <phase> <public-post-uri>` in four separate processes. Run `prepare`, `crash`, `recover`, then `verify`. Supply the staging signing key only to `crash` and `recover` through `PUBKY_BOT_SECRET_KEY_HEX`. Exit status 86 from `crash` confirms that the process stopped immediately after the homeserver accepted the write. Repeat with a new mention and the same database after migrating the test bot to v1.
+
 See the voice spec in `docs/voice.md`. Run `npm run eval:voice` for the offline voice eval. A live pass uses `JEB_MODEL_API_KEY`. The operator can preview a profile with `npm run profile:publish -- --dry-run`. Publishing the profile uses the configured writer epoch and honors the existing contract-mode and reply switches.
 
 Use `npm run post:publish -- --dry-run --file <path>` to preview a standalone post. The live command validates the post, publishes it under the bot key, reads it back and prints the public URI and App link. Long posts accept plain text or a JSON object with `title` and `body`. With `--edit <postId>`, v0 updates the stored object in place and v1 writes a revision under the same post ID. Repeat `--keep-attachment <file uri>` for each existing attachment to retain.
