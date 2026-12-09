@@ -42,6 +42,7 @@ function parsePostView(body: unknown): PostView | null {
   const view = postViewSchema.safeParse(body);
   if (!view.success) return null;
   const { details } = view.data;
+  if (details.uri !== details.uri.trim()) return null;
   try {
     const { author, postId } = parsePostUri(details.uri);
     return author === details.author && postId === details.id ? view.data : null;

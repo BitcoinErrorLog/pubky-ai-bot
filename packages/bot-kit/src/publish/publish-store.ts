@@ -95,6 +95,7 @@ export interface PublishStore {
   claimPublish(maxAttempts: number, staleMs?: number): Promise<PublishClaimRow | null>;
   failExhaustedPublishes(maxAttempts: number, staleMs?: number): Promise<number>;
   failExhaustedArtifactTags(maxAttempts: number, staleMs?: number): Promise<number>;
+  deferForWriterEpoch(queue: "publish" | "artifact", id: number, attempts: number, backoffMs: number): Promise<void>;
   reserveWriteTarget(id: number, attempt: number, target: WriteTarget): Promise<WriteTarget>;
   markPublishDone(id: number): Promise<void>;
   markPublishRetry(id: number, err: string, attempts: number): Promise<void>;
@@ -278,6 +279,19 @@ export async function setPublishCategories(db: Queryable, id: number, categories
     id,
     JSON.stringify(categories),
   ]);
+}
+
+/** Return this worker's claim without spending an attempt. Leave the prepared target and any completed work intact. */
+export async function deferForWriterEpoch(
+  db: Queryable, queue: "publish" | "artifact", id: number, attempts: number, backoffMs: number,
+): Promise<void> {
+  const table = queue === "publish" ? "publish_requests" : "artifact_tags";
+  await db.query(
+    `UPDATE ${table} SET status = 'retry', attempts = attempts - 1, last_error = 'waiting for writer epoch',
+       next_attempt_at = now() + ($3::text || ' milliseconds')::interval, updated_at = now()
+     WHERE id = $1 AND status = 'publishing' AND attempts = $2 AND attempts > 0`,
+    [id, attempts, backoffMs],
+  );
 }
 
 export async function markPublishRetry(db: Queryable, id: number, err: string, attempts: number): Promise<void> {

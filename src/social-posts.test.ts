@@ -77,21 +77,30 @@ describe("mixed-epoch public post references", () => {
 
 describe("durable post identity", () => {
   const store = new Store(process.env.DATABASE_URL!);
-  beforeAll(async () => {
-    await store.migrate();
+  async function clearRegressionRows() {
     await store.pool.query("DELETE FROM publish_requests WHERE mention_key = $1", [legacy]);
     await store.pool.query("DELETE FROM work_queue WHERE mention_key = $1", [legacy]);
+    await store.pool.query("DELETE FROM evidence WHERE mention_key = $1", [legacy]);
     await store.pool.query("DELETE FROM handled_mentions WHERE mention_key = $1", [legacy]);
     await store.pool.query("DELETE FROM feedback_items WHERE post_key = $1", [legacy]);
+  }
+
+  beforeAll(async () => {
+    await store.migrate();
+    await clearRegressionRows();
   });
-  afterAll(() => store.close());
+  afterAll(async () => {
+    try { await clearRegressionRows(); }
+    finally { await store.close(); }
+  });
 
   it("recovers a v1 mention after a crash before enqueue and ignores a replay under its old address", async () => {
     expect(await store.claim(legacy, author, bot, social)).toBe("claimed");
     expect(await queueReapedTimeoutFallback(store, legacy)).toBe(true);
     const rows = await store.pool.query("SELECT parent_uri FROM publish_requests WHERE mention_key = $1", [legacy]);
     expect(rows.rows).toEqual([{ parent_uri: social }]);
-    await store.mark(legacy, "published");
+    await store.mark(legacy, "published", { replyUri: `pubky://${bot}/pub/pubky.app/posts/00363DRJZP1ED` });
+    expect(await store.botRepliedTo(social)).toBe(true);
     await ingestOne(store, bot, { timestamp: indexedAt, body: { type: "mention", post_uri: legacy, mentioned_by: author } });
     expect((await store.pool.query("SELECT id FROM work_queue WHERE mention_key = $1", [legacy])).rows).toEqual([]);
   });

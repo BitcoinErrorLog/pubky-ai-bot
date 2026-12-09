@@ -33,7 +33,7 @@ export function primaryFeedbackKind(kinds: readonly FeedbackKind[]): FeedbackKin
   return null;
 }
 
-export function sundayFeedbackUris(items: readonly FeedbackItem[]): Set<string> {
+export function sundayFeedbackPostKeys(items: readonly FeedbackItem[]): Set<string> {
   return new Set(items.filter((i) => i.kinds.length > 0).map((i) => postIdentityKey(i.post_uri)));
 }
 

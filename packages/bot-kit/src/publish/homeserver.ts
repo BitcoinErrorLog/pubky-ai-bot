@@ -4,7 +4,7 @@ import { log } from "../log.js";
 import { parseUri, buildUri, decodeObject } from "pubky-social-specs";
 import type { CollectionLayout, StandalonePostKind } from "./post.js";
 import { writePost, type PostHead } from "./post-write.js";
-import { isStorageNotFound, resolveWriterEpoch, type WriterEpoch } from "./writer-epoch.js";
+import { isStorageNotFound, resolveWriterEpoch, WriterEpochUnavailable, type WriterEpoch } from "./writer-epoch.js";
 import { POSTS_PREFIX, samePost } from "../types.js";
 
 export interface Published {
@@ -213,7 +213,11 @@ export async function publishReply(
 
 export async function getWriterEpoch(t: Transport): Promise<WriterEpoch> {
   // Legacy injected test transports model only the v0 tree.
-  return t.writerEpoch ? t.writerEpoch() : "v0";
+  try {
+    return t.writerEpoch ? await t.writerEpoch() : "v0";
+  } catch (error) {
+    throw WriterEpochUnavailable.from(error);
+  }
 }
 
 export async function existingReply(t: Transport, parentUri: string, epoch: WriterEpoch = "v0"): Promise<string | null> {

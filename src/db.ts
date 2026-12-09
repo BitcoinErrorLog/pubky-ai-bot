@@ -1,4 +1,5 @@
 import pg from "pg";
+import { postIdentityKey } from "./types.js";
 import { DatabaseMigrator } from "./infrastructure/database/migrator.js";
 import type { SwitchName } from "./switches.js";
 import type { Draft, DraftEvidence, DraftFormat, DraftRow, DraftStatus } from "./drafts/types.js";
@@ -68,6 +69,7 @@ import {
   setPublishCategories as setPublishCategoriesSql,
   supersedePublishForReplace as supersedePublishForReplaceSql,
   reserveWriteTarget as reserveWriteTargetSql,
+  deferForWriterEpoch as deferForWriterEpochSql,
   type PublishClaimRow,
   type PublishStore,
 } from "./bot-kit/publish/publish-store.js";
@@ -585,6 +587,10 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
       ...row,
       client: row.client ? (row.client as unknown as IngestQueryable) : undefined,
     });
+  }
+
+  async deferForWriterEpoch(queue: "publish" | "artifact", id: number, attempts: number, backoffMs: number): Promise<void> {
+    await deferForWriterEpochSql(this.ingestDb(), queue, id, attempts, backoffMs);
   }
 
   async reserveWriteTarget(id: number, attempt: number, target: NonNullable<PublishClaimRow["write_target"]>) {
@@ -1112,7 +1118,7 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
          SELECT 1 FROM handled_mentions
          WHERE mention_key = $1 AND status = 'published' AND reply_uri IS NOT NULL
        ) AS ok`,
-      [postUri],
+      [postIdentityKey(postUri)],
     );
     return r.rows[0]?.ok === true;
   }

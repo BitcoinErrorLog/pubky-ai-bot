@@ -19,7 +19,7 @@ import type { Transport } from "./homeserver.js";
 import { log } from "./log.js";
 import { timestampMsFromPostId } from "./bot-kit/crockford.js";
 import { interactionArtifactApprover } from "./bot-kit/tags/policy.js";
-import { publishOne as kitPublishOne, tagOne as kitTagOne } from "./bot-kit/publish/publisher.js";
+import { publishOne as kitPublishOne, tagOne as kitTagOne, runPublish as runPublishLoop, WRITER_EPOCH_PROBE_MS } from "./bot-kit/publish/publisher.js";
 import { createRunPublishHooks } from "./publish.js";
 import { loadRuntimePersona, type RuntimePersona } from "./personas/runtime.js";
 
@@ -412,6 +412,146 @@ class TagAwareTransport implements Transport {
   async reauth(): Promise<void> {}
   async deleteJson(): Promise<void> {}
 }
+
+describe("publisher waits for a confirmed writer epoch", () => {
+  it("backs off and logs once during a sustained outage, then resumes in the same process", async () => {
+    vi.useFakeTimers();
+    const store = new Store(url);
+    vi.spyOn(store, "migrate").mockResolvedValue();
+    vi.spyOn(store, "switchOn").mockResolvedValue(false);
+    vi.spyOn(store, "failExhaustedPublishes").mockResolvedValue(0);
+    vi.spyOn(store, "failExhaustedArtifactTags").mockResolvedValue(0);
+    const posts = vi.spyOn(store, "claimPublish").mockResolvedValue(null);
+    const tags = vi.spyOn(store, "claimPendingTags").mockResolvedValue(null);
+    const artifacts = vi.spyOn(store, "claimPendingArtifactTag").mockResolvedValue(null);
+    const warning = vi.spyOn(log, "warn");
+    const home: Transport = new TagAwareTransport();
+    let ready = false;
+    home.writerEpoch = vi.fn(async () => {
+      if (!ready) throw new Error("Nexus unavailable");
+      return "v0" as const;
+    });
+    let stop: (() => Promise<void>) | undefined;
+    try {
+      stop = await runPublishLoop({ databaseUrl: url, disabledEnv: false, maxPublishAttempts: 1 }, {
+        transport: home, createStore: () => store, hooks: createRunPublishHooks(() => null),
+        listenHealth: () => { throw new Error("unexpected health listener"); },
+        listenAdmin: () => { throw new Error("unexpected admin listener"); }, closeServer: async () => {},
+      });
+      await vi.advanceTimersByTimeAsync(WRITER_EPOCH_PROBE_MS * 3);
+      expect(home.writerEpoch).toHaveBeenCalledTimes(4);
+      expect(warning.mock.calls.filter(([, message]) => String(message).includes("writer epoch unavailable"))).toHaveLength(1);
+      expect(posts).not.toHaveBeenCalled();
+      expect(tags).not.toHaveBeenCalled();
+      expect(artifacts).not.toHaveBeenCalled();
+      ready = true;
+      await vi.advanceTimersByTimeAsync(WRITER_EPOCH_PROBE_MS);
+      expect(posts).toHaveBeenCalledTimes(1);
+      expect(tags).toHaveBeenCalledTimes(1);
+      expect(artifacts).toHaveBeenCalledTimes(1);
+    } finally {
+      if (stop) await stop(); else await store.close();
+      warning.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves a prepared request and both tag queues across outages longer than their retry limit", async () => {
+    const observer = new Store(url);
+    const key = `pubky://${"b".repeat(52)}/pub/pubky.app/posts/003641VSSK0KG`;
+    const home = new TagAwareTransport();
+    const transport: Transport = home;
+    const cfg = { databaseUrl: url, disabledEnv: false, selfTags: true, maxPublishAttempts: 1 };
+    const hooks = { ...createRunPublishHooks(() => observer), validatePersonaSnapshot: undefined, tagMaxAttempts: 1 };
+    const snapshot = async () => {
+      const { rows } = await observer.pool.query(
+        `SELECT p.status, p.attempts, p.tag_attempts, p.tag_uris, p.write_target,
+           a.status AS artifact_status, a.attempts AS artifact_attempts
+         FROM publish_requests p JOIN artifact_tags a ON p.mention_key = a.post_uri
+         WHERE p.mention_key = $1 AND a.label = 'release'`, [key],
+      );
+      return rows[0];
+    };
+    // Each run is a fresh publisher. Stop after the specified failure or after all three writes.
+    const cycle = async (pause: "preflight" | "post" | "self" | "artifact" | "none") => {
+      const loopStore = new Store(url);
+      const claim = vi.spyOn(loopStore, "claimPublish");
+      const claimSelf = vi.spyOn(loopStore, "claimPendingTags");
+      const claimArtifact = vi.spyOn(loopStore, "claimPendingArtifactTag");
+      let reached = false;
+      let phase: typeof pause = "preflight";
+      let probes = 0;
+      transport.writerEpoch = async () => {
+        probes += 1;
+        // Preflight, publish admission, then the final check after the target was saved.
+        if (probes === 3 && pause === "post") phase = "post";
+        if (phase === pause && pause !== "none") {
+          reached = true;
+          throw new Error("Nexus has not yet confirmed the writer epoch");
+        }
+        return "v0";
+      };
+      const stop = await runPublishLoop(cfg, {
+        transport, createStore: () => loopStore,
+        listenHealth: () => { throw new Error("unexpected health listener"); },
+        listenAdmin: () => { throw new Error("unexpected admin listener"); },
+        closeServer: async () => {},
+        hooks: {
+          ...hooks,
+          putReplyTags: async (...args) => { phase = "self"; return hooks.putReplyTags(...args); },
+          putArtifactTag: async (...args) => {
+            phase = "artifact";
+            const uri = await hooks.putArtifactTag(...args);
+            if (pause === "none") reached = true;
+            return uri;
+          },
+        },
+      });
+      try { await vi.waitFor(() => expect(reached).toBe(true), { timeout: 3_000, interval: 5 }); } finally { await stop(); }
+      if (pause === "preflight") {
+        expect(claim).not.toHaveBeenCalled();
+        expect(claimSelf).not.toHaveBeenCalled();
+        expect(claimArtifact).not.toHaveBeenCalled();
+      }
+    };
+    try {
+      await observer.migrate();
+      await failQueuedPublish(observer);
+      await observer.pool.query("UPDATE publish_requests SET tag_uris = '[]' WHERE status = 'published' AND tag_uris IS NULL");
+      await observer.pool.query("UPDATE artifact_tags SET status = 'failed' WHERE status IN ('queued', 'retry', 'publishing')");
+      await observer.claim(key, "b".repeat(52), home.botPk);
+      await observer.insertPublishRequest({ mentionKey: key, parentUri: key, content: "Hello", evidenceId: null, categories: ["answer"] });
+      await observer.insertArtifactTag({ postUri: key, label: "release", approvedBy: "operator" });
+
+      await cycle("post");
+      const prepared = await snapshot();
+      expect(prepared).toMatchObject({ attempts: 0, status: "retry", write_target: { epoch: "v0" } });
+      for (let i = 0; i < 3; i++) await cycle("preflight");
+      expect(await snapshot()).toEqual(prepared);
+      expect(home.posts).toHaveLength(0);
+      expect(home.tagPuts).toHaveLength(0);
+
+      await observer.pool.query("UPDATE publish_requests SET next_attempt_at = now() WHERE mention_key = $1", [key]);
+      await cycle("self");
+      expect(await snapshot()).toMatchObject({ status: "published", attempts: 1, tag_attempts: 0, tag_uris: null, write_target: prepared.write_target });
+      expect(home.tagPuts).toHaveLength(0);
+      await cycle("artifact");
+      expect(await snapshot()).toMatchObject({ artifact_status: "retry", artifact_attempts: 0, tag_attempts: 0 });
+      expect(home.tagPuts).toHaveLength(1);
+
+      await observer.pool.query("UPDATE artifact_tags SET next_attempt_at = now() WHERE post_uri = $1", [key]);
+      await cycle("none");
+      expect(await snapshot()).toMatchObject({ status: "published", tag_attempts: 0, tag_uris: [expect.any(String)], artifact_status: "published", artifact_attempts: 1 });
+      expect(home.posts).toHaveLength(1);
+      expect(home.tagPuts).toHaveLength(2);
+    } finally {
+      await observer.pool.query("DELETE FROM artifact_tags WHERE post_uri = $1", [key]);
+      await observer.pool.query("DELETE FROM publish_requests WHERE mention_key = $1", [key]);
+      await observer.pool.query("DELETE FROM handled_mentions WHERE mention_key = $1", [key]);
+      await observer.close();
+    }
+  });
+});
 
 const tagCfg = {
   disabledEnv: false,

@@ -1,5 +1,5 @@
 import { postLink } from "./scout-util.js";
-import { appBaseUrl, postAppUrl, profileAppUrl, rewritePubkyCitations } from "../links.js";
+import { appBaseUrl, profileAppUrl, rewritePubkyCitations } from "../links.js";
 import { scanForSecrets } from "../secret-scrub.js";
 import { lintVoice } from "../voice.js";
 import { dropUnknownCitations, normalizeHref } from "./citations.js";

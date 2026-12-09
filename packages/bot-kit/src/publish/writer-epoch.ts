@@ -24,10 +24,34 @@ const FLAG = "/priv/social/v1/_migrated.json";
 // The completion flag format and transform revision of pubky-social-migrator 1.0.0-rc.2.
 const TRANSFORM_REV = 4;
 
+/** An unavailable guard defers all writes. It is not a failed attempt at publishing a particular row. */
+export class WriterEpochUnavailable extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : "Could not verify the writer epoch", { cause });
+    this.name = "WriterEpochUnavailable";
+  }
+
+  static from(cause: unknown): WriterEpochUnavailable {
+    return cause instanceof WriterEpochUnavailable ? cause : new WriterEpochUnavailable(cause);
+  }
+}
+
 export async function resolveWriterEpoch(
   transport: { botPk: string; getJson(path: string): Promise<unknown> },
   expected = configuredWriterEpoch(),
   nexusUrl = process.env.JEB_NEXUS_URL?.trim() || "https://nexus.staging.pubky.app",
+): Promise<WriterEpoch> {
+  try {
+    return await verifyWriterEpoch(transport, expected, nexusUrl);
+  } catch (error) {
+    throw WriterEpochUnavailable.from(error);
+  }
+}
+
+async function verifyWriterEpoch(
+  transport: { botPk: string; getJson(path: string): Promise<unknown> },
+  expected: WriterEpoch,
+  nexusUrl: string,
 ): Promise<WriterEpoch> {
   let profilePresent = true;
   try {

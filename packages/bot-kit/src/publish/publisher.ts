@@ -9,6 +9,7 @@ import {
   getWriterEpoch,
   type Transport,
 } from "./homeserver.js";
+import { WriterEpochUnavailable } from "./writer-epoch.js";
 import { prepareWrite, writePrepared, type PostWrite, type WriteTarget } from "./post-write.js";
 import { log, withMention } from "../log.js";
 import { classifyAuthFailure, isAuthError, PublisherAuthError } from "../security/auth-error.js";
@@ -442,6 +443,7 @@ export async function tagOne(
     lg.info({ tag_uris: uris }, "reply tags published");
   } catch (e) {
     if (e instanceof StoppingError || stopping()) return;
+    if (e instanceof WriterEpochUnavailable) throw e;
     await store.markTagRetry(row.id, String(e));
     lg.warn({ err: String(e) }, "reply tag PUT failed; retrying on a later tick");
   }
@@ -670,14 +672,14 @@ export async function publishOne(
     try {
       return await operation();
     } catch (error) {
-      if (!isAuthError(error)) throw error;
+      if (error instanceof WriterEpochUnavailable || !isAuthError(error)) throw error;
       if (renewed) throw new PublisherAuthError(String(error));
       renewed = true;
       try {
         await transport.reauth();
         return await operation();
       } catch (retryError) {
-        if (isAuthError(retryError)) throw new PublisherAuthError(String(retryError));
+        if (!(retryError instanceof WriterEpochUnavailable) && isAuthError(retryError)) throw new PublisherAuthError(String(retryError));
         throw retryError;
       }
     }
@@ -812,6 +814,7 @@ export async function publishOne(
 }
 
 export const PUBLISH_TICK_MS = 40;
+export const WRITER_EPOCH_PROBE_MS = 30_000;
 
 export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps): Promise<() => Promise<void>> {
   if (!deps.transport && !process.env.PUBKY_BOT_SECRET_KEY_HEX && !process.env.PUBKY_BOT_MNEMONIC && !cfg.secretKeyHex) {
@@ -841,6 +844,8 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
   }
   let stopped = false;
   let authFailed = false;
+  let epochPaused = false;
+  let nextEpochProbeAt = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let tickInFlight: Promise<void> | null = null;
   const health =
@@ -871,6 +876,13 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
             /* stay paused */
           }
         } else {
+          // Bound idle polling. Active writes still verify the account immediately before the PUT.
+          if (Date.now() >= nextEpochProbeAt) {
+            await getWriterEpoch(transport);
+            nextEpochProbeAt = Date.now() + WRITER_EPOCH_PROBE_MS;
+            if (epochPaused) log.info("writer epoch confirmed; resuming publish and tag queues");
+            epochPaused = false;
+          }
           await store.failExhaustedPublishes(cfg.maxPublishAttempts, cfg.publishStaleMs);
           await store.failExhaustedArtifactTags(hooks.tagMaxAttempts, cfg.publishStaleMs);
           const row = (await personaStageBlocked(hooks, "replies"))
@@ -880,6 +892,10 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
             try {
               await publishOne(store, transport, cfg, row, hooks);
             } catch (e) {
+              if (e instanceof WriterEpochUnavailable) {
+                await store.deferForWriterEpoch("publish", row.id, row.attempts, WRITER_EPOCH_PROBE_MS);
+                throw e;
+              }
               if (e instanceof PublisherAuthError) {
                 authFailed = true;
                 hooks.incrementAuthFailed();
@@ -908,6 +924,7 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
                 await tagOne(store, transport, cfg, tagRow, { stopping, tagVocabulary: hooks.tagVocabulary }, hooks);
               }
             } catch (e) {
+              if (e instanceof WriterEpochUnavailable) throw e;
               if (!(e instanceof TagsBlockedError) && !(e instanceof StoppingError)) {
                 log.warn({ err: String(e) }, "reply tag pass failed");
               }
@@ -925,23 +942,36 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
                 try {
                   await applyArtifactTagOne(store, transport, cfg, artifactRow, hooks);
                 } catch (e) {
+                  if (e instanceof WriterEpochUnavailable) {
+                    await store.deferForWriterEpoch("artifact", artifactRow.id, artifactRow.attempts, WRITER_EPOCH_PROBE_MS);
+                    throw e;
+                  }
                   if (e instanceof TagsBlockedError) return;
                   await store.markArtifactTagRetry(artifactRow.id, String(e), artifactRow.attempts);
                 }
               }
             } catch (e) {
+              if (e instanceof WriterEpochUnavailable) throw e;
               if (!(e instanceof TagsBlockedError)) {
                 log.warn({ err: String(e) }, "artifact tag pass failed");
               }
             }
           }
         }
-      } catch {
-        /* keep */
+      } catch (error) {
+        if (error instanceof WriterEpochUnavailable) {
+          if (!epochPaused) log.warn({ err: error.message }, "writer epoch unavailable; pausing publish and tag queues");
+          epochPaused = true;
+          nextEpochProbeAt = 0;
+          const cause = error.cause as { data?: { statusCode?: number } } | undefined;
+          if (isAuthError(cause) || cause?.data?.statusCode === 401 || cause?.data?.statusCode === 403) {
+            try { await transport.reauth(); } catch { /* Probe again after the backoff. */ }
+          }
+        }
       }
     })();
     void tickInFlight.then(() => {
-      if (!stopped) timer = setTimeout(tick, PUBLISH_TICK_MS);
+      if (!stopped) timer = setTimeout(tick, epochPaused ? WRITER_EPOCH_PROBE_MS : PUBLISH_TICK_MS);
     });
   };
   tick();

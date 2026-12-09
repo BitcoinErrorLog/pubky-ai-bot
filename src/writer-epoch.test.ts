@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildUri, buildUser } from "pubky-social-specs";
-import { configuredWriterEpoch, resolveWriterEpoch } from "./bot-kit/publish/writer-epoch.js";
+import { configuredWriterEpoch, resolveWriterEpoch, WriterEpochUnavailable } from "./bot-kit/publish/writer-epoch.js";
 
 const botPk = "9o6xrx8wgqu48dmb47uep6w3dgbwdnf5jgw83gbeuxg9yi7x444y";
 const profile = buildUser(botPk, { name: "Jeb" }).object;
@@ -42,13 +42,13 @@ describe("the account writer gate", () => {
       throw missing;
     };
     await expect(resolveWriterEpoch({ botPk, getJson }, "v0", localNexus)).rejects.toThrow("epoch");
-    await expect(resolveWriterEpoch({ botPk, getJson }, "v1", localNexus)).rejects.toBe(missing);
+    await expect(resolveWriterEpoch({ botPk, getJson }, "v1", localNexus)).rejects.toMatchObject({ name: "WriterEpochUnavailable", cause: missing });
   });
 
   it.each([{ data: { statusCode: 403 } }, Error("404 during name lookup"), Error("timed out")])(
     "propagates failed profile reads without downgrading", async (error) => {
       const getJson = async () => { throw error; };
-      await expect(resolveWriterEpoch({ botPk, getJson }, "v0", localNexus)).rejects.toBe(error);
+      await expect(resolveWriterEpoch({ botPk, getJson }, "v0", localNexus)).rejects.toMatchObject({ name: WriterEpochUnavailable.name, cause: error });
     },
   );
 });
