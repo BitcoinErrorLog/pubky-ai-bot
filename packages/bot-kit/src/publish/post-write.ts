@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { buildPost, buildUri, decodeContent, decodeObject, editPost, encodeContent, encodeObject, parseUri, planPublish, type Post } from "pubky-social-specs";
-import { allocateUniquePostId } from "../crockford.js";
+import { buildFile, buildPost, buildUri, decodeContent, decodeObject, editPost, encodeContent, encodeObject, parseUri, planPublish, type Post } from "pubky-social-specs";
+import { allocateUniquePostId, PUBKY_POST_ID_RE } from "../crockford.js";
 import { parsePostUri, samePost } from "../types.js";
 import { buildCollectionPost, buildReplyPost, buildStandalonePost, type CollectionLayout, type StandalonePostKind } from "./post.js";
 import { getWriterEpoch, type Published, type Transport } from "./homeserver.js";
+import { detectImageContentType, MAX_ATTACHMENT_BYTES } from "./upload.js";
 import { isStorageNotFound, type WriterEpoch } from "./writer-epoch.js";
 
 type Collection = { title: string; description: string; itemUris: string[]; layout?: CollectionLayout };
@@ -141,6 +142,64 @@ async function head(t: Transport, id: string): Promise<PostHead | null> {
   return t.postHead(id);
 }
 
+/** Rebuild the migrator's public media URI from the bot's own v0 descriptor and blob. */
+async function migratedImage(t: Transport, uri: string): Promise<{ uri: string; name: string } | null> {
+  const origin = `pubky://${t.botPk}`;
+  const prefix = origin + "/pub/pubky.app/files/";
+  if (!uri.startsWith(prefix) || !PUBKY_POST_ID_RE.test(uri.slice(prefix.length)) || !t.getBytes) return null;
+  const metadata = await readMaybe(t, uri.slice(origin.length));
+  if (!metadata || typeof metadata !== "object") return null;
+  const { name, src, size, content_type } = metadata as Record<string, unknown>;
+  const blobs = origin + "/pub/pubky.app/blobs/";
+  if (typeof name !== "string" || typeof src !== "string" || !src.startsWith(blobs)
+    || !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(src.slice(blobs.length))
+    || typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 || size > MAX_ATTACHMENT_BYTES) return null;
+  let media: Uint8Array;
+  try { media = await t.getBytes(src.slice(origin.length)); }
+  catch (error) { if (isStorageNotFound(error)) return null; throw error; }
+  if (media.length !== size) return null;
+  const type = detectImageContentType(media);
+  if (type !== content_type) return null;
+  const file = buildFile(t.botPk, { bytes: media, type });
+  return file.id === src.slice(blobs.length) ? { uri: file.url, name } : null;
+}
+
+async function matchesMigratedPost(t: Transport, op: PostWrite, stored: Post): Promise<boolean> {
+  const expected = buildV1NewPost(t.botPk, op).object;
+  if (stored.parent !== expected.parent && !(stored.parent && expected.parent && samePost(stored.parent, expected.parent))) return false;
+  expected.parent = stored.parent;
+  const article = decodeContent(expected);
+  const filePrefix = `pubky://${t.botPk}/pub/pubky.app/files/`;
+  let cover: string | null = null;
+  if (article?.kind === "article" && op.type !== "collection") {
+    // An explicit v0 cover wins over the first attached image.
+    let legacy;
+    try { legacy = JSON.parse(op.content); } catch { /* A plain-text long post has no explicit cover. */ }
+    if (typeof legacy?.cover_image === "string") {
+      cover = legacy.cover_image;
+      if (legacy.cover_image.startsWith(filePrefix)) {
+        const image = await migratedImage(t, legacy.cover_image);
+        if (!image) return false;
+        cover = image.uri;
+      }
+    }
+  }
+  const attachments: Post["attachments"] = [];
+  for (const item of expected.attachments) {
+    if (!item.uri.startsWith(filePrefix)) {
+      attachments.push(item);
+      continue;
+    }
+    const image = await migratedImage(t, item.uri);
+    if (!image) return false;
+    if (!cover && article?.kind === "article") cover = image.uri;
+    else attachments.push({ ...item, ...image });
+  }
+  expected.attachments = attachments;
+  if (cover && article?.kind === "article") expected.content = encodeContent({ ...article.content, cover_image: cover });
+  return isDeepStrictEqual(stored, expected);
+}
+
 export async function prepareWrite(t: Transport, op: PostWrite, epoch: WriterEpoch): Promise<WriteTarget> {
   const id = op.id ?? allocateUniquePostId();
   let editId = id;
@@ -200,14 +259,12 @@ export async function writePrepared(t: Transport, op: PostWrite, target: WriteTa
   const there = target.epoch === "v1" ? version?.json : await readMaybe(t, pub.path);
   if (epoch !== target.epoch) {
     if (epoch === "v1" && target.epoch === "v0") {
-      const migrated = await head(t, target.id);
+      // The official migration writes the original revision at <id>/<id>.json. A later edit
+      // must neither hide a successful migration nor make an unrelated initial write look successful.
+      const migrated = await readVersion(t, `/pub/social/v1/posts/${target.id}/${target.id}.json`);
       if (migrated && (there == null || isDeepStrictEqual(there, pub.json))) {
         const content = decodeHead(t.botPk, migrated);
-        const expected = buildV1NewPost(t.botPk, op).object;
-        // Migration can rewrite a legacy parent to its versionless v1 spelling.
-        const parentMatches = content.parent === expected.parent ||
-          (!!content.parent && !!expected.parent && samePost(content.parent, expected.parent));
-        if (parentMatches && isDeepStrictEqual({ ...content, parent: expected.parent }, expected)) {
+        if (await matchesMigratedPost(t, op, content)) {
           return { path: migrated.path, uri: buildUri(t.botPk, "post", target.id), json: migrated.json };
         }
       }
