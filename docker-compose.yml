@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg17
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -16,13 +16,37 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U jeb"]
+      test: ["CMD-SHELL", "pg_isready -U jeb -d jeb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pubchi-postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+      - /run/postgresql
+    volumes:
+      - pubchi_pgdata:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: pubchi_migrator
+      POSTGRES_DB: pubchi
+      POSTGRES_PASSWORD: ${PUBCHI_POSTGRES_PASSWORD:?set PUBCHI_POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pubchi_migrator -d pubchi"]
       interval: 5s
       timeout: 5s
       retries: 10
 
   ingest:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -38,9 +62,12 @@ services:
       JEB_BOT_PK: ${JEB_BOT_PK:?set JEB_BOT_PK}
       JEB_POLL_MS: ${JEB_POLL_MS:-3000}
       JEB_BIND: ${JEB_BIND:-127.0.0.1}
+      JEB_PORT: ${JEB_PORT:-8080}
 
   reason:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -53,19 +80,23 @@ services:
     environment:
       DATABASE_URL: postgres://jeb:${POSTGRES_PASSWORD}@postgres:5432/jeb
       JEB_NEXUS_URL: ${JEB_NEXUS_URL:-https://nexus.staging.pubky.app}
+      JEB_SCOUT_URL: ${JEB_SCOUT_URL:-https://nexus-scout.pubky.app}
       JEB_BOT_PK: ${JEB_BOT_PK:?set JEB_BOT_PK}
-      JEB_MODEL: ${JEB_MODEL:-gpt-4o-mini}
+      JEB_BRAIN: ${JEB_BRAIN:-moonshot}
+      JEB_MODEL: ${JEB_MODEL:-kimi-k3.1-pro}
       JEB_MODEL_API_KEY: ${JEB_MODEL_API_KEY:-}
-      JEB_MODEL_BASE_URL: ${JEB_MODEL_BASE_URL:-}
+      JEB_MODEL_BASE_URL: ${JEB_MODEL_BASE_URL:-https://api.moonshot.ai/v1}
+      JEB_MODEL_FALLBACK: ${JEB_MODEL_FALLBACK:-kimi-k3}
       JEB_CANNED_REPLY: ${JEB_CANNED_REPLY:-}
-      JEB_ADMIN_PORT: "3001"
       JEB_BIND: ${JEB_BIND:-127.0.0.1}
-      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      JEB_PORT: ${JEB_PORT:-8080}
       JEB_REASON_CONCURRENCY: ${JEB_REASON_CONCURRENCY:-2}
       JEB_NEXUS_TIMEOUT_MS: ${JEB_NEXUS_TIMEOUT_MS:-10000}
 
   publish:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -82,7 +113,80 @@ services:
       JEB_TESTNET: ${JEB_TESTNET:-0}
       JEB_BOT_PK: ${JEB_BOT_PK:?set JEB_BOT_PK}
       JEB_BIND: ${JEB_BIND:-127.0.0.1}
+      JEB_PORT: ${JEB_PORT:-8080}
+      JEB_ADMIN_PORT: ${JEB_ADMIN_PORT:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       PUBKY_BOT_SECRET_KEY_HEX: ${PUBKY_BOT_SECRET_KEY_HEX:?set PUBKY_BOT_SECRET_KEY_HEX}
+      JEB_KNOWLEDGE_ENDPOINT_ENABLED: ${JEB_KNOWLEDGE_ENDPOINT_ENABLED:-1}
+      JEB_KNOWLEDGE_BIND: "::"
+      JEB_KNOWLEDGE_PORT: "8091"
+      JEB_KNOWLEDGE_PRIVATE_HOST: publish
+      PUBCHI_KNOWLEDGE_TOKEN: ${PUBCHI_KNOWLEDGE_TOKEN:?set PUBCHI_KNOWLEDGE_TOKEN}
+
+  pubchi-migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.pubchi-migrate
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+    command: ["--role", "pubchi-migrate"]
+    depends_on:
+      pubchi-postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://pubchi_migrator:${PUBCHI_POSTGRES_PASSWORD}@pubchi-postgres:5432/pubchi
+
+  pubchi:
+    build:
+      context: .
+      dockerfile: Dockerfile.pubchi
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+    command: ["--role", "pubchi"]
+    depends_on:
+      pubchi-migrate:
+        condition: service_completed_successfully
+      publish:
+        condition: service_started
+    ports:
+      - "127.0.0.1:3015:3015"
+    environment:
+      # Local reference only; in production use the least-privilege pubchi_runtime role
+      # provisioned via ops/sql/bootstrap-pubchi-init.sql and bootstrap-pubchi-grants.sql.
+      DATABASE_URL: ${PUBCHI_RUNTIME_DB_URL:-postgres://pubchi_migrator:${PUBCHI_POSTGRES_PASSWORD}@pubchi-postgres:5432/pubchi}
+      JEB_BRAIN: ${JEB_BRAIN:-moonshot}
+      JEB_MODEL: ${JEB_MODEL:-kimi-k3}
+      JEB_MODEL_API_KEY: ${JEB_MODEL_API_KEY:?set JEB_MODEL_API_KEY}
+      JEB_NEXUS_URL: ${JEB_NEXUS_URL:-https://nexus.staging.pubky.app}
+      JEB_SCOUT_URL: ${JEB_SCOUT_URL:-https://nexus-scout.pubky.app}
+      JEB_SCOUT_RAW_ENABLED: ${JEB_SCOUT_RAW_ENABLED:-1}
+      PUBCHI_PORT: "3015"
+      PUBCHI_BIND: "0.0.0.0"
+      PUBCHI_BIND_DANGEROUS: "1"
+      PUBCHI_TRUST_PROXY: "0"
+      PUBCHI_ALLOW_LOOPBACK_AUDIENCE: "1"
+      PUBCHI_AUDIENCE_ORIGINS: ${PUBCHI_AUDIENCE_ORIGINS:-http://127.0.0.1:3015}
+      PUBCHI_ALLOWED_ORIGINS: ${PUBCHI_ALLOWED_ORIGINS:-http://localhost:3001}
+      PUBCHI_V1_SUNSET: ${PUBCHI_V1_SUNSET:-2026-10-09T00:00:00Z}
+      PUBCHI_DELEGATION_CAP_AT: ${PUBCHI_DELEGATION_CAP_AT:-2026-09-09T18:00:00Z}
+      PUBCHI_KNOWLEDGE_ENABLED: "1"
+      PUBCHI_KNOWLEDGE_URL: "http://publish:8091/internal/knowledge/retrieve"
+      PUBCHI_KNOWLEDGE_TOKEN: ${PUBCHI_KNOWLEDGE_TOKEN:?set PUBCHI_KNOWLEDGE_TOKEN}
+      PUBCHI_BASIS_V2: "1"
+      PUBCHI_FEED_PROPOSAL_V2: "1"
+      PUBCHI_PLANNER_ENABLED: "1"
+      PUBCHI_PLANNER_COHORT_PERCENT: "100"
+      PUBCHI_COMPOSED_CYPHER_ENABLED: "1"
+      PUBCHI_COMPOSED_CYPHER_COHORT_PERCENT: "100"
+      PUBCHI_WEB_ENABLED: ${PUBCHI_WEB_ENABLED:-0}
+      PUBCHI_WEB_PROVIDER: ${PUBCHI_WEB_PROVIDER:-off}
 
 volumes:
   pgdata:
+  pubchi_pgdata:

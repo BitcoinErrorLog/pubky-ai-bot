@@ -152,15 +152,17 @@ PostgreSQL `public` schema; it does not create a separate schema. Do not reuse
 the Jeb publisher's application role. The `pubchi_migrator` role should own
 the dedicated database (or otherwise have `USAGE` and `CREATE` on schema
 `public`) and have only the DDL privileges needed to apply the checked-in
-Pubchi manifest. The `pubchi_runtime` role should have
-`CONNECT` on that database, `USAGE` on schema `public`, `SELECT` on
-`pubchi_migrations`, `switches`, and `kill_switch`, and only the minimum
-`SELECT`/`INSERT`/`UPDATE`/`DELETE` privileges on `pubchi_nonces`,
-`pubchi_budget_day`, and `token_usage`. It also needs `SELECT` and `INSERT`
-on `scout_queries` (NLQ daily budget counts plus ScoutClient audit inserts;
-the runtime never `UPDATE`s or `DELETE`s that table). It should have no
-privileges on publisher tables such as `posts`, `drafts`, `publish_requests`,
-or `work_queue`.
+Pubchi manifest. The `pubchi_runtime` role should have `CONNECT` on that database, `USAGE` on
+schema `public`, `SELECT` on `pubchi_migrations`, `switches`, and
+`kill_switch`, `SELECT`/`INSERT`/`DELETE` on `pubchi_nonces`,
+`SELECT`/`INSERT`/`UPDATE` on `pubchi_budget_day`, and least-privilege `INSERT`
+only on `token_usage` (the runtime only inserts settlement rows in
+`packages/pubchi/src/budget.ts`). It also needs `SELECT`, `INSERT`, and
+`DELETE` on `scout_queries` (NLQ daily budget counts, ScoutClient audit
+inserts, and Scout budget reservation cleanup in
+`packages/bot-kit/src/scout/budget.ts`; the runtime never `UPDATE`s that
+table). It should have no privileges on publisher tables such as `posts`,
+`drafts`, `publish_requests`, or `work_queue`.
 
 Revoke `CREATE` on schema `public` from `PUBLIC` and from `pubchi_runtime`
 after migration, and do not grant the runtime role ownership, `CREATE`,
@@ -168,6 +170,8 @@ after migration, and do not grant the runtime role ownership, `CREATE`,
 `public` and only the table privileges above. Because `token_usage.id` and
 `scout_queries.id` are `BIGSERIAL`, grant `USAGE, SELECT` on
 `public.token_usage_id_seq` and `public.scout_queries_id_seq` as well.
+Portable bootstrap SQL implementing these exact roles and grants lives in
+`ops/sql/bootstrap-pubchi-init.sql` and `ops/sql/bootstrap-pubchi-grants.sql`.
 This
 repository does not perform database work; operators must apply these grants
 using their normal Railway Postgres administration path. The two Railway

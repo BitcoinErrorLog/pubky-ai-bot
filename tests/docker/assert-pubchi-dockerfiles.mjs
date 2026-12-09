@@ -122,6 +122,21 @@ function assertDedicatedDockerfile(text, expectedRole, label) {
   assert(!text.includes("warm-embeddings"), `${label}: must not warm Jeb embeddings`);
   assert(!text.includes("sources.yaml"), `${label}: must not include sources.yaml`);
   assert(!text.includes("JEB_MODEL_CACHE"), `${label}: must not bake Jeb model cache env`);
+  assertSkipsOnnxCuda(instructions, label);
+}
+
+function assertSkipsOnnxCuda(instructions, label) {
+  const hasSkipEnv = instructions.some(
+    (i) => i.op === "ENV" && /\bONNXRUNTIME_NODE_INSTALL_CUDA=skip\b/.test(i.rest),
+  );
+  const npmCiRuns = instructions.filter((i) => i.op === "RUN" && /\bnpm\s+ci\b/.test(i.rest));
+  assert(npmCiRuns.length >= 1, `${label}: expected RUN npm ci`);
+  for (const run of npmCiRuns) {
+    assert(
+      hasSkipEnv || /\bONNXRUNTIME_NODE_INSTALL_CUDA=skip\b/.test(run.rest),
+      `${label}: RUN npm ci must set ONNXRUNTIME_NODE_INSTALL_CUDA=skip so Linux x64 builds do not fail on the dead CUDA tarball`,
+    );
+  }
 }
 
 function negativeMissingCopyFails() {
@@ -166,11 +181,38 @@ CMD ["--role", "all"]
   assert(failed, "negative test: CMD --role all must be rejected for runtime image");
 }
 
+function negativeMissingCudaSkipFails() {
+  const bad = `
+FROM node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0 AS build
+COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
+RUN npm ci
+COPY packages/bot-kit ./packages/bot-kit
+COPY packages/pubchi ./packages/pubchi
+COPY packages/pubchi-schemas ./packages/pubchi-schemas
+COPY src ./src
+RUN cp -a packages/bot-kit/src src/bot-kit && cp -a packages/pubchi/src src/pubchi && cp -a packages/pubchi-schemas/src src/pubchi-schemas
+FROM node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0
+USER jeb
+ENTRYPOINT ["node", "dist/main.js"]
+CMD ["--role", "pubchi"]
+`;
+  let failed = false;
+  try {
+    assertDedicatedDockerfile(bad, "pubchi", "negative-missing-cuda-skip");
+  } catch {
+    failed = true;
+  }
+  assert(failed, "negative test: Dockerfile missing ONNXRUNTIME_NODE_INSTALL_CUDA=skip must be rejected");
+}
+
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
+const jeb = readFileSync(join(root, "Dockerfile"), "utf8");
 const runtime = readFileSync(join(root, "Dockerfile.pubchi"), "utf8");
 const migrator = readFileSync(join(root, "Dockerfile.pubchi-migrate"), "utf8");
+assertSkipsOnnxCuda(parseDockerfile(jeb), "Dockerfile");
 assertDedicatedDockerfile(runtime, "pubchi", "Dockerfile.pubchi");
 assertDedicatedDockerfile(migrator, "pubchi-migrate", "Dockerfile.pubchi-migrate");
 negativeMissingCopyFails();
 negativeWrongRoleFails();
-console.log("ok: Dockerfile.pubchi CMD --role pubchi; Dockerfile.pubchi-migrate CMD --role pubchi-migrate");
+negativeMissingCudaSkipFails();
+console.log("ok: Dockerfile, Dockerfile.pubchi (CMD --role pubchi), Dockerfile.pubchi-migrate (CMD --role pubchi-migrate)");

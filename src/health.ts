@@ -86,6 +86,8 @@ async function handleSwitchPost(req: IncomingMessage, res: ServerResponse, store
   res.end(JSON.stringify({ name, on }));
 }
 
+const ADMIN_LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
 export function listenAdmin(
   port: number,
   token: string | undefined,
@@ -93,6 +95,9 @@ export function listenAdmin(
   host = "127.0.0.1",
   _cfg?: Config,
 ): Server {
+  if (!ADMIN_LOOPBACK_HOSTS.has(host)) {
+    throw new Error(`listenAdmin refuses non-loopback host: ${host}`);
+  }
   const server = createServer(async (req, res) => {
     try {
       if (!token) {

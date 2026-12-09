@@ -845,10 +845,11 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
       : null;
   // The publish process is the only one that holds secret env, so it alone
   // serves the admin listener (reason/ingest children never see ADMIN_TOKEN
-  // or JEB_ADMIN_PORT under `--role all`).
+  // or JEB_ADMIN_PORT under `--role all`). Bind strictly to loopback even
+  // when JEB_BIND is 0.0.0.0 for /healthz.
   const admin =
     cfg.adminPort && Number.isFinite(cfg.adminPort)
-      ? deps.listenAdmin(cfg.adminPort, cfg.adminToken, store, cfg.bind)
+      ? deps.listenAdmin(cfg.adminPort, cfg.adminToken, store, "127.0.0.1")
       : null;
 
   const stopping = () => stopped;
