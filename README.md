@@ -153,14 +153,44 @@ The adapter starts `--role ingest|reason|publish` child processes from `dist/mai
 
 ## Docker
 
-`Dockerfile` and `docker-compose.yml` are written (non-root, three services, publish-only key env, `read_only` + `cap_drop: [ALL]`, Postgres on `127.0.0.1` only, password required). Compose does not bind-mount source or `.env`. The default image is Jeb `--role all`.
+`Dockerfile`, `Dockerfile.pubchi`, `Dockerfile.pubchi-migrate`, and
+`docker-compose.yml` are maintained in the repository root. All three
+Dockerfiles pin the same `node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0`
+base digest and set `ONNXRUNTIME_NODE_INSTALL_CUDA=skip` during `npm ci` for
+clean `linux/amd64` builds (`npm run test:docker` verifies all three).
 
-Pubchi Railway services must use `Dockerfile.pubchi` and `Dockerfile.pubchi-migrate` via IaC `dockerfilePath` (Railway does not expose Docker `--target` for new services). See `docs/pubchi-docker.md`.
+`docker-compose.yml` runs a local reference stack (non-root, `read_only` +
+`cap_drop: [ALL]`, `pgvector/pgvector:pg17` for Jeb on `127.0.0.1:5432`,
+dedicated `postgres:17-alpine` for Pubchi on `127.0.0.1:5433`, separate
+`ingest`/`reason`/`publish` containers with key material and optional loopback
+admin on `publish` only, plus `pubchi-migrate` and `pubchi` wired to Jeb's
+private `8091` knowledge endpoint). Compose does not bind-mount source or
+`.env`.
 
-Base image is `node:20-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0` in Jeb and Pubchi Dockerfiles.
+Pubchi services use `Dockerfile.pubchi` and `Dockerfile.pubchi-migrate` via
+Dockerfile path settings rather than `--target`. See `docs/pubchi-docker.md`.
 
-**Image build is UNVERIFIED** — Docker daemon was unavailable on this machine.
-Validate compose with `POSTGRES_PASSWORD=x JEB_BOT_PK=x PUBKY_BOT_SECRET_KEY_HEX=00… docker compose config`.
+Validate compose with:
+
+```bash
+POSTGRES_PASSWORD=x PUBCHI_POSTGRES_PASSWORD=x JEB_BOT_PK=x \
+  PUBKY_BOT_SECRET_KEY_HEX=0000000000000000000000000000000000000000000000000000000000000000 \
+  PUBCHI_KNOWLEDGE_TOKEN=0123456789abcdef0123456789abcdef JEB_MODEL_API_KEY=x \
+  docker compose config -q
+```
+
+## Infrastructure Operations and Handoff
+
+Portable deployment docs, pre-filled non-secret env templates, tested Postgres
+bootstrap SQL, and verification scripts live under:
+
+- `docs/ops/infra-handoff.md`: staged migration plan, cutover SQL, key custody, and acceptance proofs
+- `docs/ops/deployment-topology.md`: image, 4-port Jeb layout, `JEB_PORT` vs `PORT`, database role, and network architecture
+- `docs/ops/env-manifest.md`: full config-parity environment variable reference
+- `docs/ops/secret-reissue-checklist.md`: credential re-issue and verification matrix
+- `ops/env/`: non-secret production and staging templates (`jeb`, `pubchi`, `pubchi-migrate`)
+- `ops/sql/`: idempotent Postgres 16+ bootstrap and least-privilege grant scripts
+- `scripts/ops/preflight-handoff.sh` and `scripts/ops/pubchi-probe.ts`: read-only preflight and signed acceptance probes
 
 ## Knowledge ingest
 
