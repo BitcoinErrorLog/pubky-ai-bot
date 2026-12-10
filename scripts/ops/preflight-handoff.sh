@@ -3,8 +3,9 @@
 #
 # Checks health-endpoint shapes, migration ledger heads, extensions, least-
 # privilege role grants, variable-name sets, and the private knowledge endpoint.
-# Never writes to a database, never prints connection strings, tokens, or keys,
-# and exits non-zero when any check fails or when zero checks run.
+# Never writes to a database, never prints connection strings, tokens, keys, or
+# raw libpq/psql/curl stderr (failures are mapped to fixed safe categories), and
+# exits non-zero when any check fails or when zero checks run.
 #
 # Inputs (environment variables; unset inputs skip their section):
 #   JEB_HEALTHZ_URL                  e.g. https://jeb.example/healthz (ingest / JEB_PORT)
@@ -32,8 +33,11 @@ set -u
 PASS=0
 FAIL=0
 SKIP=0
-PSQL_ERR_FILE="$(mktemp)"
-trap 'rm -f "$PSQL_ERR_FILE"' EXIT
+WORK_TMP_DIR="$(mktemp -d)"
+chmod 700 "$WORK_TMP_DIR" 2>/dev/null || true
+trap 'rm -rf "$WORK_TMP_DIR"' EXIT
+PSQL_ERR_FILE="$WORK_TMP_DIR/psql_err_category"
+: > "$PSQL_ERR_FILE"
 
 last_psql_err() {
   cat "$PSQL_ERR_FILE" 2>/dev/null || true
@@ -69,7 +73,7 @@ expected_jeb_head="$(latest_migration_num "$here/src/infrastructure/database/mig
 expected_pubchi_head="$(latest_migration_num "$here/src/infrastructure/database/pubchi-migrations")"
 
 if [ -z "$expected_jeb_head" ] || [ -z "$expected_pubchi_head" ]; then
-  printf 'could not derive expected migration heads from checkout (%s)\n' "$here" >&2
+  printf 'could not derive expected migration heads from checkout\n' >&2
   exit 3
 fi
 
@@ -77,10 +81,15 @@ HTTP_CODE=""
 HTTP_BODY=""
 fetch_url() {
   local url="$1"
-  local tmp_body
-  tmp_body="$(mktemp)"
-  HTTP_CODE="$(curl -sS -m 15 -o "$tmp_body" -w '%{http_code}' "$url" 2>/dev/null || true)"
-  : "${HTTP_CODE:=000}"
+  local tmp_body raw_code
+  tmp_body="$WORK_TMP_DIR/http_body"
+  : > "$tmp_body"
+  raw_code="$(curl -sS -m 15 -o "$tmp_body" -w '%{http_code}' "$url" 2>/dev/null || true)"
+  if [[ "$raw_code" =~ ^[0-9]{3}$ ]]; then
+    HTTP_CODE="$raw_code"
+  else
+    HTTP_CODE="000"
+  fi
   HTTP_BODY="$(cat "$tmp_body" 2>/dev/null || true)"
   rm -f "$tmp_body"
 }
@@ -95,23 +104,25 @@ if [ -n "${JEB_HEALTHZ_URL:-}" ]; then
   if [ "$HTTP_CODE" = "200" ]; then
     ok "jeb /healthz 200"
   else
-    bad "jeb /healthz HTTP $HTTP_CODE"
+    bad "jeb /healthz (http_${HTTP_CODE})"
   fi
   if is_json_object "$HTTP_BODY"; then
-    ok_val="$(printf '%s' "$HTTP_BODY" | jq -r '.ok // empty')"
+    ok_val="$(printf '%s' "$HTTP_BODY" | jq -r '.ok // empty' 2>/dev/null || true)"
     if [ "$ok_val" = "true" ]; then
       ok "jeb ok:true"
     else
-      bad "jeb ok flag '${ok_val:-missing}'"
+      bad "jeb ok flag (unexpected_health_value)"
     fi
-    age="$(printf '%s' "$HTTP_BODY" | jq -r '.lastPollAgeMs // empty')"
+    age="$(printf '%s' "$HTTP_BODY" | jq -r '.lastPollAgeMs // empty' 2>/dev/null || true)"
     if [ -n "$age" ] && [[ "$age" =~ ^[0-9]+$ ]] && [ "$age" -le "${JEB_MAX_POLL_AGE_MS:-30000}" ]; then
       ok "jeb lastPollAgeMs=$age"
+    elif [ -n "$age" ] && [[ "$age" =~ ^[0-9]+$ ]]; then
+      bad "jeb lastPollAgeMs=$age (poll_age_exceeded)"
     else
-      bad "jeb lastPollAgeMs=${age:-missing}"
+      bad "jeb lastPollAgeMs (missing_or_invalid)"
     fi
   else
-    bad "jeb /healthz body is not a JSON object"
+    bad "jeb /healthz body (invalid_json)"
   fi
 else
   skip "jeb health (JEB_HEALTHZ_URL unset)"
@@ -121,10 +132,10 @@ check_auxiliary_jeb_health() {
   local label="$1"
   local url="$2"
   fetch_url "$url"
-  if [ "$HTTP_CODE" = "200" ] && is_json_object "$HTTP_BODY" && [ "$(printf '%s' "$HTTP_BODY" | jq -r '.ok // empty')" = "true" ]; then
+  if [ "$HTTP_CODE" = "200" ] && is_json_object "$HTTP_BODY" && [ "$(printf '%s' "$HTTP_BODY" | jq -r '.ok // empty' 2>/dev/null || true)" = "true" ]; then
     ok "jeb $label /healthz 200 ok:true"
   else
-    bad "jeb $label /healthz failed (HTTP $HTTP_CODE)"
+    bad "jeb $label /healthz (http_${HTTP_CODE})"
   fi
 }
 
@@ -141,40 +152,40 @@ if [ -n "${PUBCHI_HEALTHZ_URL:-}" ]; then
   if [ "$HTTP_CODE" = "200" ]; then
     ok "pubchi /healthz 200"
   else
-    bad "pubchi /healthz HTTP $HTTP_CODE"
+    bad "pubchi /healthz (http_${HTTP_CODE})"
   fi
   if is_json_object "$HTTP_BODY"; then
     for f in ok config database migrations; do
-      val="$(printf '%s' "$HTTP_BODY" | jq -r ".$f // empty")"
+      val="$(printf '%s' "$HTTP_BODY" | jq -r ".$f // empty" 2>/dev/null || true)"
       if [ "$val" = "true" ]; then
         ok "pubchi $f:true"
       else
-        bad "pubchi $f '${val:-missing}'"
+        bad "pubchi $f (not_true)"
       fi
     done
-    role_val="$(printf '%s' "$HTTP_BODY" | jq -r '.role // empty')"
+    role_val="$(printf '%s' "$HTTP_BODY" | jq -r '.role // empty' 2>/dev/null || true)"
     if [ "$role_val" = "pubchi" ]; then
       ok "pubchi role"
     else
-      bad "pubchi role '${role_val:-missing}'"
+      bad "pubchi role (mismatch)"
     fi
-    mode_val="$(printf '%s' "$HTTP_BODY" | jq -r '.mode // empty')"
+    mode_val="$(printf '%s' "$HTTP_BODY" | jq -r '.mode // empty' 2>/dev/null || true)"
     if [ "$mode_val" = "runtime" ]; then
       ok "pubchi mode runtime"
     else
-      bad "pubchi mode '${mode_val:-missing}'"
+      bad "pubchi mode (mismatch)"
     fi
-    primary_val="$(printf '%s' "$HTTP_BODY" | jq -r '.model_routing.primary // empty')"
-    fallback_val="$(printf '%s' "$HTTP_BODY" | jq -r '.model_routing.fallback // empty')"
+    primary_val="$(printf '%s' "$HTTP_BODY" | jq -r '.model_routing.primary // empty' 2>/dev/null || true)"
+    fallback_val="$(printf '%s' "$HTTP_BODY" | jq -r '.model_routing.fallback // empty' 2>/dev/null || true)"
     if [ "$primary_val" = "${PUBCHI_EXPECTED_PRIMARY:-kimi-k3.1-pro}" ]; then
       ok "pubchi primary $primary_val"
     else
-      bad "pubchi primary '${primary_val:-missing}'"
+      bad "pubchi primary (mismatch)"
     fi
     if [ "$fallback_val" = "${PUBCHI_EXPECTED_FALLBACK:-kimi-k3}" ]; then
       ok "pubchi fallback $fallback_val"
     else
-      bad "pubchi fallback '${fallback_val:-missing}'"
+      bad "pubchi fallback (mismatch)"
     fi
     for leak in url token prompt database_url; do
       if printf '%s' "$HTTP_BODY" | jq -e --arg l "$leak" '[paths | map(tostring) | join(".")] | any(test($l; "i"))' >/dev/null 2>&1; then
@@ -182,25 +193,50 @@ if [ -n "${PUBCHI_HEALTHZ_URL:-}" ]; then
       fi
     done
   else
-    bad "pubchi /healthz body is not a JSON object"
+    bad "pubchi /healthz body (invalid_json)"
   fi
 else
   skip "pubchi health (PUBCHI_HEALTHZ_URL unset)"
 fi
 
 # ---------- database helpers ----------
-# Run one query returning a single scalar. Never echoes the connection URL.
+# Map raw libpq/psql stderr strictly to fixed safe error categories.
+# Never emit raw psql/libpq stderr (invalid percent-encoding can cause libpq to
+# echo password tokens standalone on stderr).
+classify_psql_err() {
+  local err_file="$1"
+  if grep -Eqi 'invalid percent-encoded|invalid uri|missing "=" after|invalid connection option|invalid port|invalid integer value|unterminated quoted string|could not parse' "$err_file" 2>/dev/null; then
+    printf 'invalid_connection_uri'
+  elif grep -Eqi 'ssl|tls|certificate|no encryption' "$err_file" 2>/dev/null; then
+    printf 'db_tls_failed'
+  elif grep -Eqi 'authentication failed|password authentication|no password supplied|fe_sendauth|pg_hba\.conf|role .* does not exist' "$err_file" 2>/dev/null; then
+    printf 'db_auth_failed'
+  elif grep -Eqi 'permission denied|must be owner' "$err_file" 2>/dev/null; then
+    printf 'db_permission_denied'
+  elif grep -Eqi '(database|relation|schema|sequence|column) .* does not exist' "$err_file" 2>/dev/null; then
+    printf 'db_missing_object'
+  elif grep -Eqi 'timeout expired|timed out' "$err_file" 2>/dev/null; then
+    printf 'db_timeout'
+  elif grep -Eqi 'connection refused|could not connect|could not translate host name|could not resolve|network is unreachable|server closed the connection|connection to server' "$err_file" 2>/dev/null; then
+    printf 'db_connection_failed'
+  else
+    printf 'db_query_failed'
+  fi
+}
+
+# Run one query returning a single scalar. Never echoes the URL or raw stderr.
 psqlq() {
   local url="$1"
   local sql="$2"
-  local err_file out rc
-  err_file="$(mktemp)"
+  local err_file out rc cat_code
+  err_file="$WORK_TMP_DIR/psql_stderr"
+  : > "$err_file"
   : > "$PSQL_ERR_FILE"
-  out="$(PGCONNECT_TIMEOUT=10 psql "$url" -X -A -t -q -v ON_ERROR_STOP=1 -c "$sql" 2>"$err_file")"
+  out="$(PGCONNECT_TIMEOUT=10 psql -X -A -t -q -v ON_ERROR_STOP=1 -d "$url" -c "$sql" 2>"$err_file")"
   rc=$?
   if [ "$rc" -ne 0 ]; then
-    sed -E 's#postgres(ql)?://[^[:space:]]+#<redacted-url>#g; s/password=[^[:space:]]+/password=<redacted>/gi' "$err_file" \
-      | tr '\n' ' ' | cut -c1-160 > "$PSQL_ERR_FILE"
+    cat_code="$(classify_psql_err "$err_file")"
+    printf '%s' "$cat_code" > "$PSQL_ERR_FILE"
     rm -f "$err_file"
     return "$rc"
   fi
@@ -208,11 +244,14 @@ psqlq() {
   printf '%s' "$out"
 }
 
-err_suffix() {
+db_err_code() {
+  local fallback="${1:-unexpected_value}"
   local e
   e="$(last_psql_err)"
   if [ -n "$e" ]; then
-    printf ' (%s)' "$e"
+    printf '%s' "$e"
+  else
+    printf '%s' "$fallback"
   fi
 }
 
@@ -247,38 +286,38 @@ if [ -n "${JEB_DATABASE_URL:-}" ]; then
     if v="$(psqlq "$JEB_DATABASE_URL" "select current_setting('server_version_num')::int/10000")" && [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 16 ]; then
       ok "jeb db server major $v"
     else
-      bad "jeb db server version '${v:-unreachable}'$(err_suffix)"
+      bad "jeb db server version ($(db_err_code unsupported_version))"
     fi
 
     if vec="$(psqlq "$JEB_DATABASE_URL" "select extversion from pg_extension where extname='vector'")" && [ -n "$vec" ] && version_at_least "$vec" 0 8; then
       ok "jeb db extension vector $vec (>= 0.8)"
     else
-      bad "jeb db extension vector '${vec:-missing}' (need >= 0.8)$(err_suffix)"
+      bad "jeb db extension vector ($(db_err_code missing_or_outdated))"
     fi
 
     if trgm="$(psqlq "$JEB_DATABASE_URL" "select extversion from pg_extension where extname='pg_trgm'")" && [ -n "$trgm" ]; then
       ok "jeb db extension pg_trgm $trgm"
     else
-      bad "jeb db extension pg_trgm missing$(err_suffix)"
+      bad "jeb db extension pg_trgm ($(db_err_code extension_missing))"
     fi
 
     if h="$(psqlq "$JEB_DATABASE_URL" "select coalesce(max(id),0) from public.migrations")" && [ "$h" = "$expected_jeb_head" ]; then
       ok "jeb migrations head $h"
     else
-      bad "jeb migrations head '${h:-error}' expected $expected_jeb_head$(err_suffix)"
+      bad "jeb migrations head ($(db_err_code head_mismatch))"
     fi
 
     if su="$(psqlq "$JEB_DATABASE_URL" "select rolsuper from pg_roles where rolname=current_user")" && [ "$su" = "f" ]; then
       ok "jeb role is not superuser"
     else
-      bad "jeb role is superuser or unknown ('${su:-error}')$(err_suffix)"
+      bad "jeb role non-superuser check ($(db_err_code superuser_or_unknown))"
     fi
 
     for t in handled_mentions publish_requests published work_queue knowledge_chunks; do
       if n="$(psqlq "$JEB_DATABASE_URL" "select count(*) from public.$t")" && [[ "$n" =~ ^[0-9]+$ ]]; then
         ok "jeb table $t rows=$n"
       else
-        bad "jeb table $t unreadable$(err_suffix)"
+        bad "jeb table $t readable ($(db_err_code unreadable_table))"
       fi
     done
   else
@@ -294,65 +333,65 @@ if [ -n "${PUBCHI_RUNTIME_DATABASE_URL:-}" ]; then
     if h="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select coalesce(max(version),0) from public.pubchi_migrations")" && [ "$h" = "$expected_pubchi_head" ]; then
       ok "pubchi migrations head $h"
     else
-      bad "pubchi migrations head '${h:-error}' expected $expected_pubchi_head$(err_suffix)"
+      bad "pubchi migrations head ($(db_err_code head_mismatch))"
     fi
 
     if su="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select rolsuper from pg_roles where rolname=current_user")" && [ "$su" = "f" ]; then
       ok "pubchi runtime role is not superuser"
     else
-      bad "pubchi runtime role superuser flag '${su:-error}'$(err_suffix)"
+      bad "pubchi runtime role non-superuser check ($(db_err_code superuser_or_unknown))"
     fi
 
     for priv in SELECT INSERT DELETE; do
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.scout_queries','$priv')")" && [ "$r" = "t" ]; then
         ok "scout_queries $priv granted to current_user"
       else
-        bad "scout_queries $priv missing for current_user ('${r:-error}')$(err_suffix)"
+        bad "scout_queries $priv ($(db_err_code privilege_missing))"
       fi
     done
     if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.scout_queries','UPDATE')")" && [ "$r" = "f" ]; then
       ok "scout_queries UPDATE not granted"
     else
-      bad "scout_queries UPDATE granted or unknown ('${r:-error}')$(err_suffix)"
+      bad "scout_queries UPDATE absent ($(db_err_code privilege_excessive))"
     fi
 
     for priv in SELECT INSERT DELETE; do
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.pubchi_nonces','$priv')")" && [ "$r" = "t" ]; then
         ok "pubchi_nonces $priv granted"
       else
-        bad "pubchi_nonces $priv missing ('${r:-error}')$(err_suffix)"
+        bad "pubchi_nonces $priv ($(db_err_code privilege_missing))"
       fi
     done
     if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.pubchi_nonces','UPDATE')")" && [ "$r" = "f" ]; then
       ok "pubchi_nonces UPDATE not granted"
     else
-      bad "pubchi_nonces UPDATE granted or unknown ('${r:-error}')$(err_suffix)"
+      bad "pubchi_nonces UPDATE absent ($(db_err_code privilege_excessive))"
     fi
 
     for priv in SELECT INSERT UPDATE; do
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.pubchi_budget_day','$priv')")" && [ "$r" = "t" ]; then
         ok "pubchi_budget_day $priv granted"
       else
-        bad "pubchi_budget_day $priv missing ('${r:-error}')$(err_suffix)"
+        bad "pubchi_budget_day $priv ($(db_err_code privilege_missing))"
       fi
     done
     if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.pubchi_budget_day','DELETE')")" && [ "$r" = "f" ]; then
       ok "pubchi_budget_day DELETE not granted"
     else
-      bad "pubchi_budget_day DELETE granted or unknown ('${r:-error}')$(err_suffix)"
+      bad "pubchi_budget_day DELETE absent ($(db_err_code privilege_excessive))"
     fi
 
     # token_usage is least-privilege INSERT-only for pubchi_runtime (budget.ts only INSERTs).
     if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.token_usage','INSERT')")" && [ "$r" = "t" ]; then
       ok "token_usage INSERT granted"
     else
-      bad "token_usage INSERT missing ('${r:-error}')$(err_suffix)"
+      bad "token_usage INSERT ($(db_err_code privilege_missing))"
     fi
     for priv in SELECT UPDATE DELETE; do
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.token_usage','$priv')")" && [ "$r" = "f" ]; then
         ok "token_usage $priv not granted"
       else
-        bad "token_usage $priv granted or unknown ('${r:-error}')$(err_suffix)"
+        bad "token_usage $priv absent ($(db_err_code privilege_excessive))"
       fi
     done
 
@@ -360,7 +399,7 @@ if [ -n "${PUBCHI_RUNTIME_DATABASE_URL:-}" ]; then
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_table_privilege(current_user,'public.$t','SELECT')")" && [ "$r" = "t" ]; then
         ok "$t SELECT granted"
       else
-        bad "$t SELECT missing ('${r:-error}')$(err_suffix)"
+        bad "$t SELECT ($(db_err_code privilege_missing))"
       fi
     done
 
@@ -369,7 +408,7 @@ if [ -n "${PUBCHI_RUNTIME_DATABASE_URL:-}" ]; then
         if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_sequence_privilege(current_user,'$seq','$priv')")" && [ "$r" = "t" ]; then
           ok "sequence $seq $priv granted"
         else
-          bad "sequence $seq $priv missing ('${r:-error}')$(err_suffix)"
+          bad "sequence $seq $priv ($(db_err_code privilege_missing))"
         fi
       done
     done
@@ -378,20 +417,20 @@ if [ -n "${PUBCHI_RUNTIME_DATABASE_URL:-}" ]; then
       if r="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select to_regclass('public.$t') is null")" && [ "$r" = "t" ]; then
         ok "pubchi db has no Jeb table $t"
       else
-        bad "pubchi db contains Jeb table $t or unreadable ('${r:-error}')$(err_suffix)"
+        bad "pubchi db absent Jeb table $t ($(db_err_code unexpected_table))"
       fi
     done
 
     if c="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_schema_privilege(current_user,'public','CREATE')")" && [ "$c" = "f" ]; then
       ok "runtime has no CREATE on schema public"
     else
-      bad "runtime has CREATE on schema public or unknown ('${c:-error}')$(err_suffix)"
+      bad "runtime schema public CREATE absent ($(db_err_code privilege_excessive))"
     fi
 
     if tmp="$(psqlq "$PUBCHI_RUNTIME_DATABASE_URL" "select has_database_privilege(current_user,current_database(),'TEMP')")" && [ "$tmp" = "f" ]; then
       ok "runtime has no TEMP on database"
     else
-      bad "runtime has TEMP on database or unknown ('${tmp:-error}')$(err_suffix)"
+      bad "runtime database TEMP absent ($(db_err_code privilege_excessive))"
     fi
   else
     skip "pubchi database (psql not installed)"
@@ -406,19 +445,19 @@ if [ -n "${PUBCHI_MIGRATOR_DATABASE_URL:-}" ]; then
     if su="$(psqlq "$PUBCHI_MIGRATOR_DATABASE_URL" "select rolsuper from pg_roles where rolname=current_user")" && [ "$su" = "f" ]; then
       ok "pubchi migrator role is not superuser"
     else
-      bad "pubchi migrator superuser flag '${su:-error}'$(err_suffix)"
+      bad "pubchi migrator non-superuser check ($(db_err_code superuser_or_unknown))"
     fi
 
     if own="$(psqlq "$PUBCHI_MIGRATOR_DATABASE_URL" "select pg_get_userbyid(datdba)=current_user from pg_database where datname=current_database()")" && [ "$own" = "t" ]; then
       ok "pubchi migrator owns its database"
     else
-      bad "pubchi migrator does not own the database ('${own:-error}')$(err_suffix)"
+      bad "pubchi migrator database ownership ($(db_err_code ownership_mismatch))"
     fi
 
     if mh="$(psqlq "$PUBCHI_MIGRATOR_DATABASE_URL" "select coalesce(max(version),0) from public.pubchi_migrations")" && [ "$mh" = "$expected_pubchi_head" ]; then
       ok "pubchi migrator sees ledger head $mh"
     else
-      bad "pubchi migrator ledger head '${mh:-error}' expected $expected_pubchi_head$(err_suffix)"
+      bad "pubchi migrator ledger head ($(db_err_code head_mismatch))"
     fi
   else
     skip "pubchi migrator database (psql not installed)"
@@ -435,7 +474,7 @@ check_names() {
   local forb="$4"
   local n
   if [ ! -r "$file" ]; then
-    bad "$label names file unreadable"
+    bad "$label names file (unreadable_file)"
     return
   fi
   for n in $req; do
@@ -484,40 +523,49 @@ if [ -n "${KNOWLEDGE_PROBE_URL:-}" ] && [ -n "${PUBCHI_KNOWLEDGE_TOKEN:-}" ]; th
   if [ -n "${KNOWLEDGE_PRIVATE_HOST:-}" ]; then
     host_args=(-H "Host: ${KNOWLEDGE_PRIVATE_HOST}")
   fi
-  k_tmp="$(mktemp)"
-  k_code="$(curl -sS -m 10 -o "$k_tmp" -w '%{http_code}' \
+  k_tmp="$WORK_TMP_DIR/knowledge_body"
+  : > "$k_tmp"
+  raw_k_code="$(curl -sS -m 10 -o "$k_tmp" -w '%{http_code}' \
     "${host_args[@]}" \
     -H "authorization: Bearer ${PUBCHI_KNOWLEDGE_TOKEN}" \
     -H 'content-type: application/json' \
     --data '{"query":"what is Pubky","k":3}' \
     "$KNOWLEDGE_PROBE_URL" 2>/dev/null || true)"
-  : "${k_code:=000}"
+  if [[ "$raw_k_code" =~ ^[0-9]{3}$ ]]; then
+    k_code="$raw_k_code"
+  else
+    k_code="000"
+  fi
   k_body="$(cat "$k_tmp" 2>/dev/null || true)"
   rm -f "$k_tmp"
 
   if [ "$k_code" = "200" ]; then
     ok "knowledge endpoint 200 with bearer"
     if is_json_object "$k_body" && printf '%s' "$k_body" | jq -e '.audience == "public" and (.chunks | type == "array") and (.chunks | length >= 1)' >/dev/null 2>&1; then
-      k_chunks="$(printf '%s' "$k_body" | jq -r '.chunks | length')"
+      k_chunks="$(printf '%s' "$k_body" | jq -r '.chunks | length' 2>/dev/null || printf '0')"
       ok "knowledge endpoint payload audience=public chunks=$k_chunks"
     else
-      bad "knowledge endpoint payload missing audience=public or chunks"
+      bad "knowledge endpoint payload (invalid_payload)"
     fi
   else
-    bad "knowledge endpoint HTTP $k_code with bearer"
+    bad "knowledge endpoint with bearer (http_${k_code})"
   fi
 
-  bad_code="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' \
+  raw_bad_code="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' \
     "${host_args[@]}" \
     -H 'authorization: Bearer invalid' \
     -H 'content-type: application/json' \
     --data '{"query":"what is Pubky","k":3}' \
     "$KNOWLEDGE_PROBE_URL" 2>/dev/null || true)"
-  : "${bad_code:=000}"
+  if [[ "$raw_bad_code" =~ ^[0-9]{3}$ ]]; then
+    bad_code="$raw_bad_code"
+  else
+    bad_code="000"
+  fi
   if [ "$bad_code" = "401" ] || [ "$bad_code" = "403" ]; then
     ok "knowledge endpoint rejects invalid bearer ($bad_code)"
   else
-    bad "knowledge endpoint accepted invalid bearer ($bad_code)"
+    bad "knowledge endpoint invalid bearer rejection (http_${bad_code})"
   fi
 else
   skip "knowledge endpoint probe (KNOWLEDGE_PROBE_URL or PUBCHI_KNOWLEDGE_TOKEN unset)"

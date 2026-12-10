@@ -1,12 +1,42 @@
+# Local end-to-end reference stack for Jeb and Pubchi.
+#
+# Readiness:
+#   Both Postgres services run as `user: postgres` under `read_only: true`,
+#   `cap_drop: [ALL]`, and `no-new-privileges:true`, and expose `pg_isready`
+#   healthchecks over TCP loopback. Every dependent service waits via
+#   `depends_on: condition: service_healthy`. To start and wait for both
+#   databases explicitly before other work:
+#     docker compose up -d --wait postgres pubchi-postgres
+#
+# Upgrading existing local PostgreSQL 16 volumes (from prior `postgres:16-alpine`):
+#   PostgreSQL major-version data directories are not binary-compatible across
+#   major releases. Before starting `pgvector/pgvector:pg17` (or PG18):
+#   - Disposable local dev data: recreate volumes with `docker compose down -v`.
+#   - Preserve local Jeb data: while still on PG16, run
+#       docker compose exec postgres pg_dump -U jeb -Fc jeb > jeb-pg16.dump
+#     then stop the stack (`docker compose down`) and remove only the old PG16
+#     `pgdata` volume (`docker volume rm <project>_pgdata`; `pubchi_pgdata` is
+#     new in this compose file), start the new stack
+#     (`docker compose up -d --wait postgres pubchi-postgres`), ensure extensions
+#     `vector` and `pg_trgm` exist, and restore with:
+#       docker compose exec -T postgres pg_restore --no-owner --no-acl --no-comments --exit-on-error -U jeb -d jeb < jeb-pg16.dump
+#   Note on PG18 images: official PG17 images mount `/var/lib/postgresql/data`
+#   (owned by `postgres:postgres`, matching `user: postgres` below). If switching
+#   to `pgvector/pgvector:pg18` / `postgres:18-alpine`, change the volume target
+#   to `/var/lib/postgresql` (PG18 stores `PGDATA` at `/var/lib/postgresql/18/docker`).
+
 services:
   postgres:
     image: pgvector/pgvector:pg17
+    user: postgres
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
-      - /tmp
-      - /run/postgresql
+      - /tmp:mode=1777
+      - /run/postgresql:mode=1777
     volumes:
       - pgdata:/var/lib/postgresql/data
     environment:
@@ -16,19 +46,23 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U jeb -d jeb"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U jeb -d jeb"]
+      start_period: 10s
       interval: 5s
       timeout: 5s
       retries: 10
 
   pubchi-postgres:
     image: postgres:17-alpine
+    user: postgres
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
-      - /tmp
-      - /run/postgresql
+      - /tmp:mode=1777
+      - /run/postgresql:mode=1777
     volumes:
       - pubchi_pgdata:/var/lib/postgresql/data
     environment:
@@ -38,7 +72,8 @@ services:
     ports:
       - "127.0.0.1:5433:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pubchi_migrator -d pubchi"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U pubchi_migrator -d pubchi"]
+      start_period: 10s
       interval: 5s
       timeout: 5s
       retries: 10
@@ -50,8 +85,10 @@ services:
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
-      - /tmp
+      - /tmp:mode=1777
     command: ["--role", "ingest"]
     depends_on:
       postgres:
@@ -71,8 +108,10 @@ services:
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
-      - /tmp
+      - /tmp:mode=1777
     command: ["--role", "reason"]
     depends_on:
       postgres:
@@ -100,8 +139,10 @@ services:
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
-      - /tmp
+      - /tmp:mode=1777
     command: ["--role", "publish"]
     depends_on:
       postgres:
@@ -130,8 +171,10 @@ services:
     restart: "no"
     read_only: true
     cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
-      - /tmp
+      - /tmp:mode=1777
     command: ["--role", "pubchi-migrate"]
     depends_on:
       pubchi-postgres:
@@ -146,10 +189,14 @@ services:
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
-      - /tmp
+      - /tmp:mode=1777
     command: ["--role", "pubchi"]
     depends_on:
+      pubchi-postgres:
+        condition: service_healthy
       pubchi-migrate:
         condition: service_completed_successfully
       publish:

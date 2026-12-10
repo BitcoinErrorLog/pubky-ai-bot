@@ -82,13 +82,15 @@ verifies as `current_user`):
 
 - **Jeb:** Create extensions `vector` (`>= 0.8`) and `pg_trgm` as server admin
   via `ops/sql/bootstrap-jeb.sql` before first boot or restore. When restoring a
-  `pg_dump -Fc` archive into a non-superuser-owned database, pass
-  `pg_restore --no-owner --no-acl --no-comments --role=jeb_app` so extension
-  comments owned by the server admin do not cause restore errors.
+  `pg_dump -Fc` archive into a clean non-superuser-owned database, pass
+  `pg_restore --no-owner --no-acl --no-comments --exit-on-error --role=jeb_app`
+  so extension comments owned by the server admin do not cause restore errors
+  and any real restore error halts immediately.
 - **Pubchi:** Either run `--role pubchi-migrate` on a fresh database (followed by
-  `bootstrap-pubchi-grants.sql`), or restore a `pg_dump -Fc` archive with
-  `pg_restore --no-owner --no-acl --no-comments --role=pubchi_migrator` and
-  re-apply `bootstrap-pubchi-grants.sql`.
+  `bootstrap-pubchi-grants.sql`), or restore a `pg_dump -Fc` archive into a
+  clean database with
+  `pg_restore --no-owner --no-acl --no-comments --exit-on-error --role=pubchi_migrator`
+  and re-apply `bootstrap-pubchi-grants.sql`.
 
 ## 4. Network dependencies
 
@@ -105,13 +107,34 @@ verifies as `current_user`):
 
 `docker-compose.yml` provides a complete local reference topology with:
 
-- `postgres` (`pgvector/pgvector:pg17`) for Jeb, bound on `127.0.0.1:5432`.
-- `pubchi-postgres` (`postgres:17-alpine`) for Pubchi, bound on `127.0.0.1:5433`.
-- Separate `ingest`, `reason`, and `publish` Jeb containers (with `ADMIN_TOKEN`
-  and `JEB_ADMIN_PORT` wired exclusively to `publish`, plus the internal `8091`
-  knowledge server on `publish`).
-- One-shot `pubchi-migrate` followed by `pubchi` bound on `127.0.0.1:3015` and
-  calling `http://publish:8091/internal/knowledge/retrieve`.
+- `postgres` (`pgvector/pgvector:pg17`) for Jeb, bound on `127.0.0.1:5432`,
+  running as `user: postgres` under `read_only: true`, `cap_drop: [ALL]`, and
+  `no-new-privileges:true` with a TCP `pg_isready` healthcheck.
+- `pubchi-postgres` (`postgres:17-alpine`) for Pubchi, bound on
+  `127.0.0.1:5433`, with the same non-root restrictions and TCP `pg_isready`
+  healthcheck.
+- Separate `ingest`, `reason`, and `publish` Jeb containers (waiting for
+  `postgres: service_healthy`, with `ADMIN_TOKEN` and `JEB_ADMIN_PORT` wired
+  exclusively to `publish`, plus the internal `8091` knowledge server on
+  `publish`).
+- One-shot `pubchi-migrate` (waiting for `pubchi-postgres: service_healthy`)
+  followed by `pubchi` (waiting for `pubchi-postgres: service_healthy` and
+  `pubchi-migrate: service_completed_successfully`), bound on `127.0.0.1:3015`
+  and calling `http://publish:8091/internal/knowledge/retrieve`.
+
+Start and wait for both databases with
+`docker compose up -d --wait postgres pubchi-postgres`.
+
+**Upgrading existing local PG16 volumes:** PostgreSQL major-version data
+directories are not binary-compatible across PG16 and PG17/PG18. If a local
+`pgdata` volume was created with the older `postgres:16-alpine` compose file,
+either recreate disposable local volumes (`docker compose down -v`) or export
+from PG16 with `pg_dump -Fc`, remove the old volume, start the new `pgvector`
+container, and restore with
+`pg_restore --no-owner --no-acl --no-comments --exit-on-error`. If switching
+Compose to PG18 images (`pgvector/pgvector:pg18` / `postgres:18-alpine`),
+update the volume mount target from `/var/lib/postgresql/data` to
+`/var/lib/postgresql` (PG18 stores `PGDATA` in `/var/lib/postgresql/18/docker`).
 
 ## 6. Clean-clone repo artefacts vs platform-managed state
 
