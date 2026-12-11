@@ -188,8 +188,8 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     await insertMaintenanceWindowSql(this.ingestDb(), botId, nexusUrl, startedAtMs, endedAtMs);
   }
 
-  async recordMaintenanceSkip(mentionKey: string, author: string, botId: string): Promise<void> {
-    await recordMaintenanceSkipSql(this.ingestDb(), mentionKey, author, botId);
+  async recordMaintenanceSkip(mentionKey: string, author: string, botId: string, sourceUri?: string): Promise<void> {
+    await recordMaintenanceSkipSql(this.ingestDb(), mentionKey, author, botId, sourceUri);
   }
 
   async claim(

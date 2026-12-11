@@ -279,6 +279,8 @@ describe("assertSigningKeyMatchesBotPk and openTransport identity check", () => 
         secretKeyHex: secretHexA,
         homeserverPk: derivedB,
         testnet: false,
+        nexusUrl: "https://nexus.staging.pubky.app",
+        writerEpoch: "v0",
         expectedBotPk: derivedB,
       }),
     ).rejects.toThrow(/JEB_BOT_PK/);

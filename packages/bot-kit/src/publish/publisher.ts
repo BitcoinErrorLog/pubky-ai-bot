@@ -667,8 +667,9 @@ export async function publishOne(
     if (reason) throw new PublishBlockedError(reason);
   };
 
-  // Hard pause (`JEB_DISABLED=1`, `global`, `kill_switch`) defers with ZERO network I/O.
-  if (await hardPauseActive(store, cfg, hooks.envSwitchOn)) {
+  // Hard pause (`JEB_DISABLED=1`, `global`, `kill_switch`, or persona `global`/`replies`)
+  // defers with ZERO network I/O.
+  if ((await hardPauseActive(store, cfg, hooks.envSwitchOn)) || (await personaStageBlocked(hooks, "replies"))) {
     throw new PublishBlockedError("replies switch on");
   }
 
@@ -917,7 +918,6 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
           const hardPaused = await hardPauseActive(store, cfg, hooks.envSwitchOn);
           const fleetRepliesPaused = await repliesBlocked(store, cfg, hooks.envSwitchOn);
           const personaRepliesPaused = await personaStageBlocked(hooks, "replies");
-          const repliesPaused = hardPaused || fleetRepliesPaused || personaRepliesPaused;
           const proactivePaused = hardPaused || (await proactiveBlocked(store, cfg, hooks.envSwitchOn));
           const weeklyPaused = hardPaused || (await weeklyBlocked(store, cfg, hooks.envSwitchOn));
           const collectionsPaused = hardPaused || (await collectionsBlocked(store, cfg, hooks.envSwitchOn));
@@ -940,16 +940,17 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
             await store.failExhaustedArtifactTags(hooks.tagMaxAttempts, cfg.publishStaleMs);
           }
 
-          const row = hardPaused
-            ? null
-            : await store.claimPublish(cfg.maxPublishAttempts, cfg.publishStaleMs, {
-                hardPaused,
-                replies: repliesPaused,
-                proactive: proactivePaused,
-                weekly: weeklyPaused,
-                collections: collectionsPaused,
-                allowConfirmWithTarget: !hardPaused,
-              });
+          const row =
+            hardPaused || personaRepliesPaused
+              ? null
+              : await store.claimPublish(cfg.maxPublishAttempts, cfg.publishStaleMs, {
+                  hardPaused,
+                  replies: fleetRepliesPaused,
+                  proactive: proactivePaused,
+                  weekly: weeklyPaused,
+                  collections: collectionsPaused,
+                  allowConfirmWithTarget: !hardPaused && !personaRepliesPaused,
+                });
           if (row) {
             try {
               await publishOne(store, transport, cfg, row, hooks);

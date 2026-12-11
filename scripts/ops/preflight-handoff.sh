@@ -114,7 +114,7 @@ is_json_object() {
   printf '%s' "$1" | jq -e 'type == "object"' >/dev/null 2>&1
 }
 
-# ---------- health: Jeb (all three processes + publisher_auth required; no silent skips) ----------
+# ---------- health: Jeb (all three processes + role + publisher_auth + writer_epoch + held_publishes; no silent skips) ----------
 check_jeb_ingest_health() {
   local url="$1"
   if [ -z "$url" ]; then
@@ -132,6 +132,11 @@ check_jeb_ingest_health() {
       ok "jeb ingest ok:true"
     else
       bad "jeb ingest ok flag (unexpected_health_value)"
+    fi
+    if printf '%s' "$HTTP_BODY" | jq -e '.role == "ingest"' >/dev/null 2>&1; then
+      ok "jeb ingest role:ingest"
+    else
+      bad "jeb ingest role (mismatch_or_missing)"
     fi
     age="$(printf '%s' "$HTTP_BODY" | jq -r 'if (.lastPollAgeMs | type) == "number" and (.lastPollAgeMs | floor) == .lastPollAgeMs and .lastPollAgeMs >= 0 then (.lastPollAgeMs | tostring) else empty end' 2>/dev/null || true)"
     if [ -n "$age" ] && [[ "$age" =~ ^[0-9]+$ ]] && [ "$age" -le "${JEB_MAX_POLL_AGE_MS:-30000}" ]; then
@@ -164,6 +169,11 @@ check_jeb_reason_health() {
     else
       bad "jeb reason ok flag (unexpected_health_value)"
     fi
+    if printf '%s' "$HTTP_BODY" | jq -e '.role == "reason"' >/dev/null 2>&1; then
+      ok "jeb reason role:reason"
+    else
+      bad "jeb reason role (mismatch_or_missing)"
+    fi
     age="$(printf '%s' "$HTTP_BODY" | jq -r 'if (.lastPollAgeMs | type) == "number" and (.lastPollAgeMs | floor) == .lastPollAgeMs and .lastPollAgeMs >= 0 then (.lastPollAgeMs | tostring) else empty end' 2>/dev/null || true)"
     if [ -n "$age" ] && [[ "$age" =~ ^[0-9]+$ ]]; then
       ok "jeb reason lastPollAgeMs=$age"
@@ -193,12 +203,34 @@ check_jeb_publish_health() {
     else
       bad "jeb publish ok flag (unexpected_health_value)"
     fi
+    if printf '%s' "$HTTP_BODY" | jq -e '.role == "publish"' >/dev/null 2>&1; then
+      ok "jeb publish role:publish"
+    else
+      bad "jeb publish role (mismatch_or_missing)"
+    fi
     if printf '%s' "$HTTP_BODY" | jq -e '.publisher_auth == "ok"' >/dev/null 2>&1; then
       ok "jeb publish publisher_auth:ok"
     elif printf '%s' "$HTTP_BODY" | jq -e '.publisher_auth == "failed"' >/dev/null 2>&1; then
       bad "jeb publish publisher_auth (failed)"
     else
       bad "jeb publish publisher_auth (missing_or_invalid)"
+    fi
+    if printf '%s' "$HTTP_BODY" | jq -e '.writer_epoch == "confirmed"' >/dev/null 2>&1; then
+      ok "jeb publish writer_epoch:confirmed"
+    elif printf '%s' "$HTTP_BODY" | jq -e '.writer_epoch == "checking"' >/dev/null 2>&1; then
+      bad "jeb publish writer_epoch (checking)"
+    elif printf '%s' "$HTTP_BODY" | jq -e '.writer_epoch == "paused"' >/dev/null 2>&1; then
+      bad "jeb publish writer_epoch (paused)"
+    else
+      bad "jeb publish writer_epoch (missing_or_invalid)"
+    fi
+    if printf '%s' "$HTTP_BODY" | jq -e '(.held_publishes | type) == "number" and .held_publishes == 0' >/dev/null 2>&1; then
+      ok "jeb publish held_publishes=0"
+    elif printf '%s' "$HTTP_BODY" | jq -e '(.held_publishes | type) == "number" and .held_publishes > 0' >/dev/null 2>&1; then
+      held_cnt="$(printf '%s' "$HTTP_BODY" | jq -r '.held_publishes | tostring' 2>/dev/null || printf 'nonzero')"
+      bad "jeb publish held_publishes=$held_cnt (nonzero_holds)"
+    else
+      bad "jeb publish held_publishes (unknown_or_missing)"
     fi
   else
     bad "jeb publish /healthz body (invalid_json)"
@@ -379,13 +411,29 @@ if [ -n "${JEB_DATABASE_URL:-}" ]; then
       bad "jeb role non-superuser check ($(db_err_code superuser_or_unknown))"
     fi
 
-    for t in handled_mentions publish_requests published work_queue knowledge_chunks; do
+    for t in handled_mentions publish_requests published work_queue knowledge_chunks maintenance_windows; do
       if n="$(psqlq "$JEB_DATABASE_URL" "select count(*) from public.$t")" && [[ "$n" =~ ^[0-9]+$ ]]; then
         ok "jeb table $t rows=$n"
       else
         bad "jeb table $t readable ($(db_err_code unreadable_table))"
       fi
     done
+
+    if held="$(psqlq "$JEB_DATABASE_URL" "select count(*) from public.publish_requests where status='held'")" && [ "$held" = "0" ]; then
+      ok "jeb held_publishes=0"
+    elif [ -n "${held:-}" ] && [[ "$held" =~ ^[0-9]+$ ]]; then
+      bad "jeb held_publishes=$held (nonzero_holds)"
+    else
+      bad "jeb held_publishes ($(db_err_code unknown_holds))"
+    fi
+
+    if pending_col="$(psqlq "$JEB_DATABASE_URL" "select count(*) from public.collection_rules where cardinality(pending_items) > 0")" && [ "$pending_col" = "0" ]; then
+      ok "jeb pending_collection_updates=0"
+    elif [ -n "${pending_col:-}" ] && [[ "$pending_col" =~ ^[0-9]+$ ]]; then
+      bad "jeb pending_collection_updates=$pending_col (nonzero_pending_collections)"
+    else
+      bad "jeb pending_collection_updates ($(db_err_code unknown_pending_collections))"
+    fi
   else
     skip "jeb database (psql not installed)"
   fi

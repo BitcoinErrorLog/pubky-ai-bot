@@ -160,6 +160,22 @@ describe("scripts/ops/pubchi-probe evaluation helpers", () => {
     expect(fallbackUsed.inconclusive).toBeUndefined();
     expect(fallbackUsed.routing_status).toBe("fallback_used");
     expect(fallbackUsed.failure_reason).toMatch(/primaryOnly/);
+
+    // Mixed primary + fallback concurrent traffic must report inconclusive (never definite fallback or green pass).
+    for (const lastRole of ["primary", "fallback"] as const) {
+      const mixedTraffic = evaluateProbeCase("c6-draft", 200, 5000, validDraftPayload, {
+        fallbackDelta: 1,
+        primaryDelta: 1,
+        totalAnsweredDelta: 2,
+        lastAnsweredRole: lastRole,
+        lastAnsweredModel: lastRole === "primary" ? "kimi-k3.1-pro" : "kimi-k3",
+        primaryModel: "kimi-k3.1-pro",
+      });
+      expect(mixedTraffic.pass, `mixed lastRole=${lastRole}`).toBe(false);
+      expect(mixedTraffic.inconclusive, `mixed lastRole=${lastRole}`).toBe(true);
+      expect(mixedTraffic.routing_status, `mixed lastRole=${lastRole}`).toBe("inconclusive");
+      expect(mixedTraffic.failure_reason).toMatch(/inconclusive/i);
+    }
   });
 
   it("fetchHealthRouting + buildRoutingCheck fail closed when /healthz routing fields are absent", async () => {

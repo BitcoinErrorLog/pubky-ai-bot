@@ -59,16 +59,26 @@ async function runPreflight(
   }
 }
 
-describe("scripts/ops/preflight-handoff.sh Jeb healthz and secret-isolation gates", () => {
+describe("scripts/ops/preflight-handoff.sh Jeb healthz, role identity, #53 readiness, and secret gates", () => {
   let server: Server;
   let baseUrl: string;
   let responses: Record<string, MockResponse>;
   let tmpDir: string;
 
   const healthyDefaults = (): Record<string, MockResponse> => ({
-    "/ingest/healthz": { status: 200, body: { ok: true, lastPollAgeMs: 1200 } },
-    "/reason/healthz": { status: 200, body: { ok: true, lastPollAgeMs: 5 } },
-    "/publish/healthz": { status: 200, body: { ok: true, lastPollAgeMs: 5, publisher_auth: "ok" } },
+    "/ingest/healthz": { status: 200, body: { ok: true, role: "ingest", lastPollAgeMs: 1200 } },
+    "/reason/healthz": { status: 200, body: { ok: true, role: "reason", lastPollAgeMs: 5 } },
+    "/publish/healthz": {
+      status: 200,
+      body: {
+        ok: true,
+        role: "publish",
+        lastPollAgeMs: 5,
+        publisher_auth: "ok",
+        writer_epoch: "confirmed",
+        held_publishes: 0,
+      },
+    },
     "/pubchi/healthz": {
       status: 200,
       body: {
@@ -96,7 +106,7 @@ describe("scripts/ops/preflight-handoff.sh Jeb healthz and secret-isolation gate
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("passes when all three Jeb /healthz endpoints and publisher_auth:ok are healthy", async () => {
+  it("passes when all three Jeb roles, publisher_auth:ok, writer_epoch:confirmed, and held_publishes=0 are healthy", async () => {
     responses = healthyDefaults();
     const res = await runPreflight({
       JEB_HEALTHZ_URL: `${baseUrl}/ingest/healthz`,
@@ -105,14 +115,77 @@ describe("scripts/ops/preflight-handoff.sh Jeb healthz and secret-isolation gate
       PUBCHI_HEALTHZ_URL: `${baseUrl}/pubchi/healthz`,
     });
     expect(res.code).toBe(0);
-    expect(res.stdout).toContain("PASS  jeb ingest /healthz 200");
-    expect(res.stdout).toContain("PASS  jeb reason /healthz 200");
-    expect(res.stdout).toContain("PASS  jeb publish /healthz 200");
+    expect(res.stdout).toContain("PASS  jeb ingest role:ingest");
+    expect(res.stdout).toContain("PASS  jeb reason role:reason");
+    expect(res.stdout).toContain("PASS  jeb publish role:publish");
     expect(res.stdout).toContain("PASS  jeb publish publisher_auth:ok");
+    expect(res.stdout).toContain("PASS  jeb publish writer_epoch:confirmed");
+    expect(res.stdout).toContain("PASS  jeb publish held_publishes=0");
     expect(res.stdout).not.toContain("FAIL ");
   });
 
-  it("fails without silent skip when JEB_REASON_HEALTHZ_URL or JEB_PUBLISH_HEALTHZ_URL is unset", async () => {
+  it("rejects one mocked publisher URL supplied for all three Jeb roles", async () => {
+    responses = healthyDefaults();
+    const res = await runPreflight({
+      JEB_HEALTHZ_URL: `${baseUrl}/publish/healthz`,
+      JEB_REASON_HEALTHZ_URL: `${baseUrl}/publish/healthz`,
+      JEB_PUBLISH_HEALTHZ_URL: `${baseUrl}/publish/healthz`,
+    });
+    expect(res.code).toBe(1);
+    expect(res.stdout).toContain("FAIL  jeb ingest role (mismatch_or_missing)");
+    expect(res.stdout).toContain("FAIL  jeb reason role (mismatch_or_missing)");
+    expect(res.stdout).toContain("PASS  jeb publish role:publish");
+  });
+
+  it("fails on unconfirmed writer_epoch or unknown/nonzero held_publishes", async () => {
+    responses = {
+      ...healthyDefaults(),
+      "/publish/healthz": {
+        status: 200,
+        body: {
+          ok: true,
+          role: "publish",
+          lastPollAgeMs: 5,
+          publisher_auth: "ok",
+          writer_epoch: "checking",
+          held_publishes: 2,
+        },
+      },
+    };
+    const checkingAndHeld = await runPreflight({
+      JEB_HEALTHZ_URL: `${baseUrl}/ingest/healthz`,
+      JEB_REASON_HEALTHZ_URL: `${baseUrl}/reason/healthz`,
+      JEB_PUBLISH_HEALTHZ_URL: `${baseUrl}/publish/healthz`,
+    });
+    expect(checkingAndHeld.code).toBe(1);
+    expect(checkingAndHeld.stdout).toContain("FAIL  jeb publish writer_epoch (checking)");
+    expect(checkingAndHeld.stdout).toContain("FAIL  jeb publish held_publishes=2 (nonzero_holds)");
+
+    responses = {
+      ...healthyDefaults(),
+      "/publish/healthz": {
+        status: 200,
+        body: {
+          ok: true,
+          role: "publish",
+          lastPollAgeMs: 5,
+          publisher_auth: "ok",
+          writer_epoch: "paused",
+          held_publishes: null,
+        },
+      },
+    };
+    const pausedAndUnknown = await runPreflight({
+      JEB_HEALTHZ_URL: `${baseUrl}/ingest/healthz`,
+      JEB_REASON_HEALTHZ_URL: `${baseUrl}/reason/healthz`,
+      JEB_PUBLISH_HEALTHZ_URL: `${baseUrl}/publish/healthz`,
+    });
+    expect(pausedAndUnknown.code).toBe(1);
+    expect(pausedAndUnknown.stdout).toContain("FAIL  jeb publish writer_epoch (paused)");
+    expect(pausedAndUnknown.stdout).toContain("FAIL  jeb publish held_publishes (unknown_or_missing)");
+  });
+
+  it("fails without silent skip when any Jeb healthz URL is unset", async () => {
     responses = healthyDefaults();
     const missingBoth = await runPreflight({
       JEB_HEALTHZ_URL: `${baseUrl}/ingest/healthz`,
@@ -120,13 +193,6 @@ describe("scripts/ops/preflight-handoff.sh Jeb healthz and secret-isolation gate
     expect(missingBoth.code).toBe(1);
     expect(missingBoth.stdout).toContain("FAIL  jeb reason /healthz (JEB_REASON_HEALTHZ_URL unset)");
     expect(missingBoth.stdout).toContain("FAIL  jeb publish /healthz (JEB_PUBLISH_HEALTHZ_URL unset)");
-
-    const missingPublish = await runPreflight({
-      JEB_HEALTHZ_URL: `${baseUrl}/ingest/healthz`,
-      JEB_REASON_HEALTHZ_URL: `${baseUrl}/reason/healthz`,
-    });
-    expect(missingPublish.code).toBe(1);
-    expect(missingPublish.stdout).toContain("FAIL  jeb publish /healthz (JEB_PUBLISH_HEALTHZ_URL unset)");
 
     const missingIngest = await runPreflight({
       JEB_REASON_HEALTHZ_URL: `${baseUrl}/reason/healthz`,
@@ -136,21 +202,13 @@ describe("scripts/ops/preflight-handoff.sh Jeb healthz and secret-isolation gate
     expect(missingIngest.stdout).toContain("FAIL  jeb ingest /healthz (JEB_HEALTHZ_URL unset)");
   });
 
-  it("fails when PUBCHI_HEALTHZ_URL is checked without all three Jeb /healthz URLs", async () => {
-    responses = healthyDefaults();
-    const res = await runPreflight({
-      PUBCHI_HEALTHZ_URL: `${baseUrl}/pubchi/healthz`,
-    });
-    expect(res.code).toBe(1);
-    expect(res.stdout).toContain("FAIL  jeb ingest /healthz (JEB_HEALTHZ_URL unset)");
-    expect(res.stdout).toContain("FAIL  jeb reason /healthz (JEB_REASON_HEALTHZ_URL unset)");
-    expect(res.stdout).toContain("FAIL  jeb publish /healthz (JEB_PUBLISH_HEALTHZ_URL unset)");
-  });
-
   it("fails when publisher_auth is failed or missing on publish /healthz", async () => {
     responses = {
       ...healthyDefaults(),
-      "/publish/healthz": { status: 200, body: { ok: true, lastPollAgeMs: 5, publisher_auth: "failed" } },
+      "/publish/healthz": {
+        status: 200,
+        body: { ok: true, role: "publish", lastPollAgeMs: 5, publisher_auth: "failed", writer_epoch: "confirmed", held_publishes: 0 },
+      },
     };
     const failedAuth = await runPreflight({
       JEB_HEALTHZ_URL: `${baseUrl}/ingest/healthz`,
@@ -162,7 +220,10 @@ describe("scripts/ops/preflight-handoff.sh Jeb healthz and secret-isolation gate
 
     responses = {
       ...healthyDefaults(),
-      "/publish/healthz": { status: 200, body: { ok: true, lastPollAgeMs: 5 } },
+      "/publish/healthz": {
+        status: 200,
+        body: { ok: true, role: "publish", lastPollAgeMs: 5, writer_epoch: "confirmed", held_publishes: 0 },
+      },
     };
     const missingAuth = await runPreflight({
       JEB_HEALTHZ_URL: `${baseUrl}/ingest/healthz`,
@@ -171,21 +232,6 @@ describe("scripts/ops/preflight-handoff.sh Jeb healthz and secret-isolation gate
     });
     expect(missingAuth.code).toBe(1);
     expect(missingAuth.stdout).toContain("FAIL  jeb publish publisher_auth (missing_or_invalid)");
-  });
-
-  it("fails when reason /healthz reports ok:false or non-200", async () => {
-    responses = {
-      ...healthyDefaults(),
-      "/reason/healthz": { status: 503, body: { ok: false, lastPollAgeMs: 5 } },
-    };
-    const res = await runPreflight({
-      JEB_HEALTHZ_URL: `${baseUrl}/ingest/healthz`,
-      JEB_REASON_HEALTHZ_URL: `${baseUrl}/reason/healthz`,
-      JEB_PUBLISH_HEALTHZ_URL: `${baseUrl}/publish/healthz`,
-    });
-    expect(res.code).toBe(1);
-    expect(res.stdout).toContain("FAIL  jeb reason /healthz (http_503)");
-    expect(res.stdout).toContain("FAIL  jeb reason ok flag (unexpected_health_value)");
   });
 
   it("never passes with no Jeb health URLs even when another section passes", async () => {

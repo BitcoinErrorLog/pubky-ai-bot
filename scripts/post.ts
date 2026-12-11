@@ -28,11 +28,7 @@ import { allocateUniquePostId } from "../src/bot-kit/crockford.js";
 import { buildV1NewPost, prepareWrite, writePrepared, type PostWrite } from "../src/bot-kit/publish/post-write.js";
 import { writerConfigFromEnv } from "../src/writer-config.js";
 import { Store } from "../src/db.js";
-<<<<<<< HEAD
-import { getWriterEpoch, openTransport, publicBotPk } from "../src/homeserver.js";
-=======
-import { assertSigningKeyMatchesBotPk, openTransport } from "../src/homeserver.js";
->>>>>>> 6c480d5 (ops: pre-cutover verification fixes, maintenance window guards, and Jeb Dockerfile parity)
+import { assertSigningKeyMatchesBotPk, getWriterEpoch, openTransport } from "../src/homeserver.js";
 import { secretFromEnv } from "../src/keys.js";
 import { postAppUrl } from "../src/links.js";
 import {

@@ -120,18 +120,18 @@ resumes). See [Maintenance pause semantics and cursor verification](#maintenance
 
 | Step | Action | Owner |
 |---|---|---|
-| C1 | **Snapshot switches, stop intake, drain queues, then pause legacy Jeb and close legacy Pubchi intake:** (a) Run `ops/sql/maintenance-pause-drain.sql` (or `npx tsx scripts/ops/maintenance-window.ts snapshot-and-drain`) on the legacy Jeb database to snapshot exact pre-cutover `switches` + `kill_switch` into `public.maintenance_switch_snapshot`, pause only autonomous intake (`consumption`, `weekly`) while keeping `generation`/`replies` running, record `window_start_ms`, and wait until `work_queue`, `publish_requests`, and `artifact_tags` drain to `0`. (b) Once all three active queues are `0`, run `ops/sql/maintenance-global-pause.sql` (or `maintenance-window.ts global-pause`) to assert full global pause. (Runtime defense-in-depth: `publishOne`/`runPublish` also defers paused rows without burning retry attempts if a row is ever claimed under a switch.) (c) **Close legacy Pubchi public intake** (block external ingress / return 503) and wait for all in-flight Pubchi requests to finish so `pubchi_nonces` and `pubchi_budget_day` stop changing and both deployments cannot accept the same signed request against separate nonce stores. | `BitcoinErrorLog` |
+| C1 | **Snapshot switches, stop intake, drain queues, then pause legacy Jeb and close legacy Pubchi intake:** (a) Run `ops/sql/maintenance-pause-drain.sql` (or `npx tsx scripts/ops/maintenance-window.ts snapshot-and-drain`) on the legacy Jeb database to snapshot exact pre-cutover `switches` + `kill_switch` into `public.maintenance_switch_snapshot`, pause only new mention intake and new weekly scheduling (`consumption`, `weekly_schedule`) while keeping `weekly`/`generation`/`replies` running so already-queued weekly posts and replies drain, record `window_start_ms` derived from the snapshot's persisted `captured_at`, and wait until `work_queue`, `publish_requests`, `held_publishes`, `artifact_tags`, and `pending_collection_updates` all reach `0`. If a queue is already blocked by a prior operator pause (for example `proactive`, `weekly`, or `collections` was enabled before cutover), inspect those rows before pausing globally: either lift that specific operator switch briefly to drain them (re-enabling it afterward), or explicitly supersede/cancel them after operator sign-off. (b) Once all active queues, holds, and pending collection updates are `0`, run `ops/sql/maintenance-global-pause.sql` (or `maintenance-window.ts global-pause`) to assert full global pause. (c) **Close legacy Pubchi public intake** (block external ingress / return 503) and wait for all in-flight Pubchi requests to finish so `pubchi_nonces` and `pubchi_budget_day` stop changing and both deployments cannot accept the same signed request against separate nonce stores. | `BitcoinErrorLog` |
 | C2 | **Stop all legacy writers completely:** Stop legacy Jeb (single-publisher invariant: never run two publishers with the same identity) AND stop legacy Pubchi so zero writes occur to either legacy database before snapshot. Confirm all Stage B rehearsal services remain stopped. | `BitcoinErrorLog` |
-| C3 | **Final snapshots and clean restore with `--exit-on-error`:** Export final `pg_dump -Fc` archives of both stopped legacy databases. Confirm target production databases (`jeb`, `pubchi`) are clean/empty (re-bootstrap via `ops/sql/bootstrap-jeb.sql` and `ops/sql/bootstrap-pubchi-init.sql` if needed). Restore Jeb with `pg_restore --no-owner --no-acl --no-comments --exit-on-error --role=jeb_app` and Pubchi with `pg_restore --no-owner --no-acl --no-comments --exit-on-error --role=pubchi_migrator`, apply `ops/sql/bootstrap-pubchi-grants.sql`, compare row counts across all tables (confirming `public.maintenance_switch_snapshot` carried over), and run `scripts/ops/preflight-handoff.sh --db-only` database checks. | `BitcoinErrorLog`, `SpontaneousOverthrow` |
-| C4 | **Verify pre-maintenance accounting, advance cursor, restore exact switches, enter identity, and start target Jeb:** Enter the production identity (`PUBKY_BOT_SECRET_KEY_HEX`) into the target secret store (checklist row 9; boot fails fast if derived key disagrees with `JEB_BOT_PK`) and remove rehearsal `JEB_SWITCH_GLOBAL=1` / `JEB_DISABLED=1` overrides. On the restored target Jeb database, run `npx tsx scripts/ops/maintenance-window.ts verify-and-advance --window-start-ms <window_start_ms>` so every pre-maintenance Nexus notification is confirmed accounted for in `handled_mentions` before recording `[window_start_ms, window_end_ms]` in `public.maintenance_windows` and advancing `public.cursor_state.last_ts`. Then run `ops/sql/maintenance-restore-switches.sql` (or `maintenance-window.ts restore-switches`) to restore exact pre-cutover `switches` and `kill_switch` flags (preserving any switches that were already on before maintenance). Start target Jeb and confirm boot identity verification plus all three `/healthz` ports (`JEB_PORT`, `+1`, `+2` with `publisher_auth: "ok"`). | `BitcoinErrorLog` enters key, `SpontaneousOverthrow` starts |
-| C5 | Start target production Pubchi; run `scripts/ops/preflight-handoff.sh` (with `JEB_HEALTHZ_URL`, `JEB_REASON_HEALTHZ_URL`, `JEB_PUBLISH_HEALTHZ_URL`, `PUBCHI_HEALTHZ_URL`, DB URLs, and private knowledge probe) and `scripts/ops/pubchi-probe.ts` against the new production origin. | `BitcoinErrorLog` |
+| C3 | **Final snapshots, clean restore with `--exit-on-error`, schema upgrade, and DB preflight:** Export final `pg_dump -Fc` archives of both stopped legacy databases. Confirm target production databases (`jeb`, `pubchi`) are clean/empty (re-bootstrap via `ops/sql/bootstrap-jeb.sql` and `ops/sql/bootstrap-pubchi-init.sql` if needed). Restore Jeb with `pg_restore --no-owner --no-acl --no-comments --exit-on-error --role=jeb_app` and Pubchi with `pg_restore --no-owner --no-acl --no-comments --exit-on-error --role=pubchi_migrator`, apply `ops/sql/bootstrap-pubchi-grants.sql`, and compare row counts across all tables (confirming `public.maintenance_switch_snapshot` carried over). **Migration order:** if the legacy source database was on an older schema (for example head `116` prior to Social v1 + maintenance migrations `117` to `123`), either migrate the source before dump or apply pending Jeb migrations on the restored target database BEFORE C3 preflight (`DATABASE_URL="$TARGET_JEB_DATABASE_URL" JEB_BOT_PK="$JEB_BOT_PK" node dist/main.js --role optouts` runs `DatabaseMigrator` up to head `123` with zero writers and no signing key). Then run `JEB_DATABASE_URL="$TARGET_JEB_DATABASE_URL" PUBCHI_RUNTIME_DATABASE_URL="$TARGET_PUBCHI_RUNTIME_DATABASE_URL" PUBCHI_MIGRATOR_DATABASE_URL="$TARGET_PUBCHI_MIGRATOR_DATABASE_URL" scripts/ops/preflight-handoff.sh --db-only` and verify `migrations` head `123`, `held_publishes=0`, and `pending_collection_updates=0`. | `BitcoinErrorLog`, `SpontaneousOverthrow` |
+| C4 | **Verify pre-maintenance accounting, advance cursor, restore exact switches, enter identity, and start target Jeb:** Enter the production identity (`PUBKY_BOT_SECRET_KEY_HEX`) into the target secret store (checklist row 9; boot fails fast if derived key disagrees with `JEB_BOT_PK`) and remove rehearsal `JEB_SWITCH_GLOBAL=1` / `JEB_DISABLED=1` overrides. On the restored target Jeb database, run `DATABASE_URL="$TARGET_JEB_DATABASE_URL" JEB_BOT_PK="$JEB_BOT_PK" JEB_NEXUS_URL="$JEB_NEXUS_URL" npx tsx scripts/ops/maintenance-window.ts verify-and-advance` (derives `window_start_ms` from the saved snapshot's `captured_at`, rechecks the snapshot, global pause, and drained queues/holds/pending collections under the maintenance advisory lock, verifies all pre-maintenance Nexus notifications, records `[window_start_ms, window_end_ms]` in `public.maintenance_windows`, and advances `public.cursor_state.last_ts`). Then run `ops/sql/maintenance-restore-switches.sql` (or `maintenance-window.ts restore-switches`) against `$TARGET_JEB_DATABASE_URL` to restore exact pre-cutover `switches` and `kill_switch` flags. Start target Jeb and confirm boot identity verification plus all three `/healthz` ports (`JEB_PORT` `role: "ingest"`, `+1` `role: "reason"`, `+2` `role: "publish"` with `publisher_auth: "ok"`, `writer_epoch: "confirmed"`, `held_publishes: 0`). | `BitcoinErrorLog` enters key, `SpontaneousOverthrow` starts |
+| C5 | Start target production Pubchi; run `scripts/ops/preflight-handoff.sh` (with `JEB_HEALTHZ_URL`, `JEB_REASON_HEALTHZ_URL`, `JEB_PUBLISH_HEALTHZ_URL`, `PUBCHI_HEALTHZ_URL`, `JEB_DATABASE_URL`, `PUBCHI_RUNTIME_DATABASE_URL`, `PUBCHI_MIGRATOR_DATABASE_URL`, and private knowledge probe) and `scripts/ops/pubchi-probe.ts` against the new production origin. | `BitcoinErrorLog` |
 | C6 | Switch the App configuration (`PUBKY_RUNTIME_PUBCHI_API_URL` and any frontend deployment env) to the new Pubchi origin and redeploy. | `infin1t3`, `BitcoinErrorLog` |
 | C7 | Confirm legacy Jeb and legacy Pubchi remain stopped (not deleted) for the 7-day rollback window. | `BitcoinErrorLog` |
 | C8 | Observe for 30 minutes: 21 health samples on both services, Pubchi logs clean of unexpected 5xx, and one live mention answered by Jeb from a test account. | `BitcoinErrorLog`, `SpontaneousOverthrow` |
 
 ### Step C1 SQL: snapshot prior switches, drain queues, then pause
 
-Run `ops/sql/maintenance-pause-drain.sql` first (idempotent: `ON CONFLICT (id) DO NOTHING` preserves the original pre-maintenance snapshot even if re-run):
+Run `ops/sql/maintenance-pause-drain.sql` first (idempotent: `ON CONFLICT (id) DO NOTHING` preserves the original pre-maintenance snapshot even if re-run, and derives `window_start_ms` from persisted `captured_at`):
 
 ```sql
 BEGIN;
@@ -152,14 +152,15 @@ SELECT
   COALESCE((SELECT jsonb_object_agg(name, on_flag) FROM public.switches), '{}'::jsonb)
 ON CONFLICT (id) DO NOTHING;
 
--- Stop autonomous intake and scheduled work only so in-flight queues drain.
+-- Stop new mention intake and new weekly scheduling only so in-flight queues
+-- (including already-queued weekly posts) drain to zero.
 INSERT INTO public.switches (name, on_flag, updated_at)
 SELECT n, TRUE, now()
-FROM unnest(ARRAY['consumption', 'weekly']) AS n
+FROM unnest(ARRAY['consumption', 'weekly_schedule']) AS n
 ON CONFLICT (name) DO UPDATE SET on_flag = TRUE, updated_at = now();
 
 SELECT
-  (EXTRACT(EPOCH FROM now()) * 1000)::bigint AS window_start_ms,
+  FLOOR(EXTRACT(EPOCH FROM captured_at) * 1000)::bigint AS window_start_ms,
   captured_at,
   kill_switch_disabled,
   switch_flags
@@ -169,12 +170,14 @@ WHERE id = 1;
 SELECT
   (SELECT COUNT(*) FROM public.work_queue WHERE status IN ('queued', 'claimed')) AS active_work,
   (SELECT COUNT(*) FROM public.publish_requests WHERE status IN ('queued', 'retry', 'publishing')) AS active_publish,
-  (SELECT COUNT(*) FROM public.artifact_tags WHERE status IN ('queued', 'retry', 'publishing')) AS active_artifact_tags;
+  (SELECT COUNT(*) FROM public.publish_requests WHERE status = 'held') AS held_publishes,
+  (SELECT COUNT(*) FROM public.artifact_tags WHERE status IN ('queued', 'retry', 'publishing', 'revoking')) AS active_artifact_tags,
+  (SELECT COUNT(*) FROM public.collection_rules WHERE cardinality(pending_items) > 0) AS pending_collection_updates;
 
 COMMIT;
 ```
 
-Wait until `active_work = 0`, `active_publish = 0`, and `active_artifact_tags = 0`, then run `ops/sql/maintenance-global-pause.sql` (fails closed if the snapshot is missing or queues are still active):
+Wait until `active_work = 0`, `active_publish = 0`, `held_publishes = 0`, `active_artifact_tags = 0`, and `pending_collection_updates = 0`, then run `ops/sql/maintenance-global-pause.sql` (fails closed if the snapshot is missing or queues/holds/pending collections remain):
 
 ```sql
 BEGIN;
@@ -186,7 +189,9 @@ DECLARE
   snap_id INTEGER;
   active_work BIGINT;
   active_publish BIGINT;
+  held_publishes BIGINT;
   active_tags BIGINT;
+  pending_collections BIGINT;
 BEGIN
   SELECT id INTO snap_id
     FROM public.maintenance_switch_snapshot
@@ -197,10 +202,12 @@ BEGIN
   END IF;
   SELECT COUNT(*) INTO active_work FROM public.work_queue WHERE status IN ('queued', 'claimed');
   SELECT COUNT(*) INTO active_publish FROM public.publish_requests WHERE status IN ('queued', 'retry', 'publishing');
-  SELECT COUNT(*) INTO active_tags FROM public.artifact_tags WHERE status IN ('queued', 'retry', 'publishing');
-  IF active_work > 0 OR active_publish > 0 OR active_tags > 0 THEN
-    RAISE EXCEPTION 'queues are not drained yet (work=%, publish=%, artifact_tags=%); wait for drain before global pause',
-      active_work, active_publish, active_tags;
+  SELECT COUNT(*) INTO held_publishes FROM public.publish_requests WHERE status = 'held';
+  SELECT COUNT(*) INTO active_tags FROM public.artifact_tags WHERE status IN ('queued', 'retry', 'publishing', 'revoking');
+  SELECT COUNT(*) INTO pending_collections FROM public.collection_rules WHERE cardinality(pending_items) > 0;
+  IF active_work > 0 OR active_publish > 0 OR held_publishes > 0 OR active_tags > 0 OR pending_collections > 0 THEN
+    RAISE EXCEPTION 'queues are not drained yet (work=%, publish=%, held=%, artifact_tags=%, pending_collections=%); wait for drain and resolve holds before global pause',
+      active_work, active_publish, held_publishes, active_tags, pending_collections;
   END IF;
 END $$;
 
@@ -208,7 +215,7 @@ INSERT INTO public.switches (name, on_flag, updated_at)
 SELECT n, TRUE, now()
 FROM unnest(ARRAY[
   'global','consumption','generation','replies',
-  'scout','feed','web','proactive','weekly','collections'
+  'scout','feed','web','proactive','weekly','weekly_schedule','collections'
 ]) AS n
 ON CONFLICT (name) DO UPDATE SET on_flag = TRUE, updated_at = now();
 UPDATE public.kill_switch SET disabled = TRUE WHERE id = 1;
@@ -227,31 +234,26 @@ Verified codebase behaviour (`packages/bot-kit/src/ingest.ts`,
 
 - Ingest persists its notification cursor in `public.cursor_state (bot_id, nexus_url, last_ts, first_boot_done)` where `last_ts` is a `BIGINT` Unix timestamp in **milliseconds**.
 - While ingest is blocked (`JEB_DISABLED=1`, `consumption`/`global` switch ON) or stopped, `pollOnce()` exits before calling `nexus.notifications(...)` or `store.setCursor(...)`, leaving `cursor_state.last_ts` frozen at the pre-pause timestamp while `first_boot_done` stays `TRUE`.
-- Blindly advancing `cursor_state.last_ts` to `now()` has two edge cases:
-  1. Mentions posted **before** `window_start_ms` that were not yet ingested before intake paused could be skipped silently.
-  2. Mentions posted **during** `[window_start_ms, window_end_ms]` that Nexus indexes **after** resume (`notification.timestamp > window_end_ms`) would still be returned by `nexus.notifications(botPk, last_ts)` after resume.
-- Both edge cases are enforced in code (`packages/bot-kit/src/maintenance.ts` and `packages/bot-kit/src/ingest.ts`):
-  1. **Pre-maintenance accounting check (fail-closed):** `scripts/ops/maintenance-window.ts verify-and-advance --window-start-ms <window_start_ms>` paginates Nexus notifications since `cursor_state.last_ts`, verifies zero active `work_queue`/`publish_requests` rows, and confirms every notification whose effective timestamp (decoded from its Crockford Base32 post ID when valid, otherwise `notification.timestamp`) is strictly `< window_start_ms` already exists in `handled_mentions` with terminal status `published` or `skipped`. If any pre-maintenance mention is missing/unresolved or notification pagination truncates, the command exits `2` without modifying the database.
-  2. **Delayed Nexus indexing guard:** When verification succeeds, `verify-and-advance` atomically inserts `[window_start_ms, window_end_ms]` into `public.maintenance_windows` and advances `public.cursor_state.last_ts = GREATEST(last_ts, window_end_ms)` with `first_boot_done = TRUE`. After resume, `ingestOne` checks `public.maintenance_windows` against each notification's decoded post timestamp; any late-indexed mention authored during `[window_start_ms, window_end_ms]` is recorded in `handled_mentions` as `status = 'skipped', skip_reason = 'maintenance_window'` with zero work enqueued, while mentions authored before `window_start_ms` or after `window_end_ms` are processed normally.
+- Both pre-maintenance accounting and delayed-indexing edge cases are enforced in code (`packages/bot-kit/src/maintenance.ts` and `packages/bot-kit/src/ingest.ts`):
+  1. **Saved-pause verification and pre-maintenance accounting (fail-closed):** `scripts/ops/maintenance-window.ts verify-and-advance` derives `window_start_ms` directly from the persisted `maintenance_switch_snapshot.captured_at` (rejecting mismatched, stale, or Unix-seconds starts), strictly paginates Nexus notifications since `cursor_state.last_ts`, verifies zero active `work_queue`/`publish_requests`/`artifact_tags` rows plus zero `held` publishes and zero `pending_items` collection updates, rejects malformed known `mention`/`reply` events while ignoring unrelated types, honors prior recorded `maintenance_windows` for the same `(bot_id, nexus_url)` during rollback (recording intentional skips atomically with `postIdentityKey` and original `source_uri`), clamps `nextCursorTs` if clock skew places a post-maintenance mention behind `window_end_ms`, and rechecks the same snapshot, active global pause, and drained queues under `pg_advisory_xact_lock(2026121001)` inside an active transaction before committing. Any violation exits `2` with zero database mutations.
+  2. **Delayed Nexus indexing guard:** When verification succeeds, `verify-and-advance` atomically inserts `[window_start_ms, window_end_ms]` into `public.maintenance_windows` and advances `public.cursor_state.last_ts`. After resume, `ingestOne` loads `public.maintenance_windows` before refreshing `lastPollAt` and checks each notification's decoded Crockford post timestamp; any late-indexed mention authored during `[window_start_ms, window_end_ms]` is recorded in `handled_mentions` under `postIdentityKey` (preserving `source_uri`) as `status = 'skipped', skip_reason = 'maintenance_window'` with zero work enqueued, while mentions authored before `window_start_ms` or after `window_end_ms` are processed normally.
 
-Command at Step C4 (and Rollback Step 3) on the restored database, before
-restoring switches and starting Jeb:
+Command at **Step C4** on the restored **target** Jeb database (before restoring switches and starting target Jeb):
 
 ```bash
 DATABASE_URL="$TARGET_JEB_DATABASE_URL" \
 JEB_BOT_PK="$JEB_BOT_PK" \
 JEB_NEXUS_URL="$JEB_NEXUS_URL" \
-  npx tsx scripts/ops/maintenance-window.ts verify-and-advance \
-    --window-start-ms "$WINDOW_START_MS"
+  npx tsx scripts/ops/maintenance-window.ts verify-and-advance
 ```
 
 ### Step C4 SQL: restore exact prior switch flags
 
 Only after confirming legacy Jeb is stopped and `verify-and-advance` exited `0`,
 run `ops/sql/maintenance-restore-switches.sql` (or
-`npx tsx scripts/ops/maintenance-window.ts restore-switches`) to restore the
-exact pre-maintenance `switches` rows and `kill_switch.disabled` flag (never
-unconditionally clearing switches that were intentionally on before cutover):
+`DATABASE_URL="$TARGET_JEB_DATABASE_URL" npx tsx scripts/ops/maintenance-window.ts restore-switches`)
+against the restored target database to restore the exact pre-maintenance
+`switches` rows and `kill_switch.disabled` flag:
 
 ```sql
 BEGIN;
@@ -296,10 +298,10 @@ COMMIT;
 
 ### Rollback (any time inside the 7-day window)
 
-Here “legacy” identifies the old host. Run a build compatible with the
-restored database and Jeb’s current writer epoch there. A pre-Social-v1
-binary requires the pre-upgrade snapshot, stopped writers and a still-v0
-account. Once the account migrates to v1, use only v1-capable builds.
+Here "legacy" identifies the old host. Run a build compatible with the restored
+database (schema head `123`) and Jeb's current writer epoch there. A
+pre-Social-v1 binary requires the pre-upgrade snapshot, stopped writers, and a
+still-v0 account. Once the account migrates to v1, use only v1-capable builds.
 See the [Jeb rollback guidance](../../README.md) before starting.
 
 All writers on both environments must be stopped before synchronizing state;
@@ -307,9 +309,10 @@ never restart legacy services against stale pre-cutover databases or rely on
 partial table copies.
 
 1. **Snapshot switches, drain queues, and stop ALL writers first:** Run
-   `ops/sql/maintenance-pause-drain.sql` (recording `window_start_ms`), drain
-   `work_queue`, `publish_requests`, and `artifact_tags` to `0`, then run
-   `ops/sql/maintenance-global-pause.sql` on the target Jeb database. Close
+   `ops/sql/maintenance-pause-drain.sql` on `$TARGET_JEB_DATABASE_URL`, drain
+   `work_queue`, `publish_requests`, `held_publishes`, `artifact_tags`, and
+   `pending_collection_updates` to `0`, then run
+   `ops/sql/maintenance-global-pause.sql` on `$TARGET_JEB_DATABASE_URL`. Close
    target Pubchi intake and drain in-flight requests; stop target Jeb
    (single-publisher invariant) and target Pubchi. Confirm legacy Jeb and
    legacy Pubchi are also stopped (zero active writers anywhere).
@@ -325,18 +328,30 @@ partial table copies.
    and
    `pg_restore --no-owner --no-acl --no-comments --exit-on-error --role=<legacy-pubchi-migrator>`
    (or connect directly as those owning roles), re-apply least-privilege grants
-   on the legacy Pubchi database, and verify table row counts.
-3. **Verify pre-maintenance mentions, skip rollback-window mentions, and restore exact switches:**
-   Run `scripts/ops/maintenance-window.ts verify-and-advance --window-start-ms "$WINDOW_START_MS"`
-   on the restored legacy Jeb database to verify pre-rollback accounting,
-   record `[window_start_ms, window_end_ms]` in `public.maintenance_windows`,
-   and advance `public.cursor_state.last_ts`. Then run
-   `ops/sql/maintenance-restore-switches.sql` to restore exact pre-rollback
-   switch flags.
-4. **Restart legacy services and repoint the App:** Start legacy Jeb (confirm
-   all three `/healthz` ports healthy plus `publisher_auth: "ok"`) and legacy
-   Pubchi (confirm `/healthz`), then point the App back at the legacy Pubchi
-   origin (both origins remain valid audiences in `PUBCHI_AUDIENCE_ORIGINS`).
+   on the legacy Pubchi database, and verify table row counts and DB preflight
+   passing both DB URLs explicitly
+   (`JEB_DATABASE_URL="$LEGACY_JEB_DATABASE_URL" PUBCHI_RUNTIME_DATABASE_URL="$LEGACY_PUBCHI_RUNTIME_DATABASE_URL" PUBCHI_MIGRATOR_DATABASE_URL="$LEGACY_PUBCHI_MIGRATOR_DATABASE_URL" scripts/ops/preflight-handoff.sh --db-only`).
+3. **Verify pre-rollback mentions, skip rollback-window mentions, and restore exact switches on the restored legacy DB (with a compatible build):**
+
+```bash
+DATABASE_URL="$LEGACY_JEB_DATABASE_URL" \
+JEB_BOT_PK="$JEB_BOT_PK" \
+JEB_NEXUS_URL="$JEB_NEXUS_URL" \
+  npx tsx scripts/ops/maintenance-window.ts verify-and-advance
+
+DATABASE_URL="$LEGACY_JEB_DATABASE_URL" \
+  npx tsx scripts/ops/maintenance-window.ts restore-switches
+```
+
+   Prior cutover windows in `public.maintenance_windows` are honored
+   automatically so cutover-window mentions first surfacing during rollback do
+   not block verification.
+4. **Restart legacy services (compatible build) and repoint the App:** Start
+   legacy Jeb (confirm all three `/healthz` roles healthy plus
+   `publisher_auth: "ok"`, `writer_epoch: "confirmed"`, `held_publishes: 0`)
+   and legacy Pubchi (confirm `/healthz`), then point the App back at the
+   legacy Pubchi origin (both origins remain valid audiences in
+   `PUBCHI_AUDIENCE_ORIGINS`).
 
 After the rollback window closes, complete the "After acceptance" steps in
 [secret-reissue-checklist.md](secret-reissue-checklist.md).
@@ -382,10 +397,10 @@ for signed request inputs and semantic validation.
 | Proof | How | Pass |
 |---|---|---|
 | Pubchi health | `GET /healthz` | HTTP 200; `ok`, `config`, `database`, `migrations` all `true`; `role: "pubchi"`, `mode: "runtime"`; `model_routing.primary` = `kimi-k3.1-pro`, `fallback` = `kimi-k3`, `fallbackAfterMs` = `15000` |
-| Jeb health | `GET /healthz` on all three Jeb processes (`JEB_PORT` ingest, `JEB_PORT+1` reason, `JEB_PORT+2` publish) via `scripts/ops/preflight-handoff.sh` | All three return HTTP 200 and `ok: true`; ingest `lastPollAgeMs` below `JEB_POLL_MS` plus a small margin; publish returns `publisher_auth: "ok"`. Missing any of the three URLs or `publisher_auth !== "ok"` fails preflight (no silent skips) |
+| Jeb health | `GET /healthz` on all three Jeb processes (`JEB_PORT` ingest, `JEB_PORT+1` reason, `JEB_PORT+2` publish) via `scripts/ops/preflight-handoff.sh` | All three return HTTP 200, `ok: true`, and their distinct `role` (`"ingest"`, `"reason"`, `"publish"`); ingest `lastPollAgeMs` below `JEB_POLL_MS` plus a small margin; publish returns `publisher_auth: "ok"`, `writer_epoch: "confirmed"`, and `held_publishes: 0`. Missing any URL, mismatched `role`, or unhealthy field fails preflight (no silent skips) |
 | Normal ask (knowledge) | `pubchi-probe.ts` case `normal-ask` ("In one sentence, what is Pubky?") | HTTP 200, non-empty `summary`, `citations` contains at least 1 `kind: "knowledge"` entry |
 | C5 tag suggestions | `pubchi-probe.ts` case `c5-tags` with `PROBE_C5_URI` | HTTP 200, `section: "tag_suggestions"`, `tag_suggestions` is a non-empty top-level array |
-| C6 draft | `pubchi-probe.ts` case `c6-draft` | HTTP 200 within 30 s, `section: "draft_post"`, `draft_post.kind` is `"short"` or `"long"`, non-empty `draft_post.content`, and verified single-request `/healthz` routing evidence (`primaryDelta === 1`, `totalAnsweredDelta === 1`, `fallbackDelta === 0`, `lastAnsweredRole === "primary"`). Missing or ambiguous routing evidence is reported as `inconclusive` (non-passing, exit 2), never a green pass |
+| C6 draft | `pubchi-probe.ts` case `c6-draft` | HTTP 200 within 30 s, `section: "draft_post"`, `draft_post.kind` is `"short"` or `"long"`, non-empty `draft_post.content`, and verified single-request `/healthz` routing evidence (`primaryDelta === 1`, `totalAnsweredDelta === 1`, `fallbackDelta === 0`, `lastAnsweredRole === "primary"`). Missing, regressed, concurrent, or mixed primary + fallback traffic is reported as `inconclusive` (non-passing, exit 2), never a green pass |
 | Web search | `pubchi-probe.ts` case `web` | HTTP 200, non-empty `summary`, `basis: "web"` or at least one `kind: "web"` citation present |
 | Scout and thread | `pubchi-probe.ts` cases `rank-users` and `image-only-thread` (with `PROBE_IMAGE_ONLY_URI`) | HTTP 200 with evidence/summary (requires `DELETE` on `scout_queries` and `USAGE` on `scout_queries_id_seq`) |
 | Knowledge endpoint | From inside the private network, `POST http://<jeb-private-host>:8091/internal/knowledge/retrieve` with bearer and `{"query":"what is Pubky","k":3}` | HTTP 200, JSON `audience: "public"` and 1 to 3 chunks; invalid bearer returns 401 |

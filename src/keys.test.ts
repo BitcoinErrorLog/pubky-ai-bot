@@ -286,9 +286,26 @@ describe("allowlist coverage drift guard", () => {
       expect(keys, `docker-compose service ${svc}`).not.toContain("GITHUB_TOKEN");
       expect(keys, `docker-compose service ${svc}`).not.toContain("GH_TOKEN");
     }
-    for (const rel of ["../ops/env/jeb.prod.env.example", "../ops/env/jeb.staging.env.example"]) {
+    for (const rel of [
+      "../.env.example",
+      "../ops/env/jeb.prod.env.example",
+      "../ops/env/jeb.staging.env.example",
+      "../ops/env/pubchi.prod.env.example",
+      "../ops/env/pubchi.staging.env.example",
+      "../ops/env/pubchi-migrate.env.example",
+    ]) {
       const text = readFileSync(new URL(rel, import.meta.url), "utf8");
-      expect(text, rel).not.toMatch(/^\s*JEB_GITHUB_TOKEN=/m);
+      const parsed: NodeJS.ProcessEnv = {};
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const eq = line.indexOf("=");
+        if (eq > 0) parsed[line.slice(0, eq).trim()] = line.slice(eq + 1);
+      }
+      expect(parsed.JEB_GITHUB_TOKEN, rel).toBeUndefined();
+      expect(parsed.GITHUB_TOKEN, rel).toBeUndefined();
+      expect(parsed.GH_TOKEN, rel).toBeUndefined();
+      expect(() => assertNoPublisherForbiddenEnv(parsed), rel).not.toThrow();
     }
   });
 

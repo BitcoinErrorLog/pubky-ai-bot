@@ -1,11 +1,14 @@
--- Stage C1a/C1b: Snapshot pre-maintenance switch state and stop intake +
--- scheduled work so active work_queue, publish_requests, and artifact_tags
--- rows drain cleanly BEFORE asserting global pause.
+-- Stage C1a/C1b: Snapshot pre-maintenance switch state and stop new mention
+-- intake + new weekly scheduling (`consumption`, `weekly_schedule`) while
+-- keeping `weekly`, `generation`, `replies`, `global`, and `kill_switch`
+-- untouched so already-accepted work_queue, publish_requests (including queued
+-- weekly posts), and artifact_tags rows drain cleanly BEFORE global pause.
 --
 -- Serialized with maintenance-global-pause.sql and
 -- maintenance-restore-switches.sql via pg_advisory_xact_lock(2026121001).
--- Idempotent: re-running after switches have already been flipped preserves the
--- original pre-maintenance snapshot (ON CONFLICT (id) DO NOTHING).
+-- Idempotent: re-running preserves the original pre-maintenance snapshot
+-- (`ON CONFLICT (id) DO NOTHING`) and derives `window_start_ms` from the
+-- persisted `captured_at` timestamp so retries return the exact same start.
 --
 -- Usage:
 --   psql "$JEB_DATABASE_URL" -v ON_ERROR_STOP=1 -f ops/sql/maintenance-pause-drain.sql
@@ -28,15 +31,16 @@ SELECT
   COALESCE((SELECT jsonb_object_agg(name, on_flag) FROM public.switches), '{}'::jsonb)
 ON CONFLICT (id) DO NOTHING;
 
--- Stop autonomous intake and scheduled weekly runs only. Leave global,
--- generation, replies, and kill_switch untouched so in-flight queues drain.
+-- Stop new mention intake and new weekly scheduling only. Leave `weekly`,
+-- `global`, `generation`, `replies`, and `kill_switch` untouched so in-flight
+-- queues (including already-queued weekly posts) drain to zero.
 INSERT INTO public.switches (name, on_flag, updated_at)
 SELECT n, TRUE, now()
-FROM unnest(ARRAY['consumption', 'weekly']) AS n
+FROM unnest(ARRAY['consumption', 'weekly_schedule']) AS n
 ON CONFLICT (name) DO UPDATE SET on_flag = TRUE, updated_at = now();
 
 SELECT
-  (EXTRACT(EPOCH FROM now()) * 1000)::bigint AS window_start_ms,
+  FLOOR(EXTRACT(EPOCH FROM captured_at) * 1000)::bigint AS window_start_ms,
   captured_at,
   kill_switch_disabled,
   switch_flags
@@ -46,6 +50,8 @@ WHERE id = 1;
 SELECT
   (SELECT COUNT(*) FROM public.work_queue WHERE status IN ('queued', 'claimed')) AS active_work,
   (SELECT COUNT(*) FROM public.publish_requests WHERE status IN ('queued', 'retry', 'publishing')) AS active_publish,
-  (SELECT COUNT(*) FROM public.artifact_tags WHERE status IN ('queued', 'retry', 'publishing')) AS active_artifact_tags;
+  (SELECT COUNT(*) FROM public.publish_requests WHERE status = 'held') AS held_publishes,
+  (SELECT COUNT(*) FROM public.artifact_tags WHERE status IN ('queued', 'retry', 'publishing', 'revoking')) AS active_artifact_tags,
+  (SELECT COUNT(*) FROM public.collection_rules WHERE cardinality(pending_items) > 0) AS pending_collection_updates;
 
 COMMIT;

@@ -21,11 +21,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Store } from "../src/db.js";
-<<<<<<< HEAD
-import { getWriterEpoch, openTransport, publicBotPk } from "../src/homeserver.js";
-=======
-import { assertSigningKeyMatchesBotPk, openTransport } from "../src/homeserver.js";
->>>>>>> 6c480d5 (ops: pre-cutover verification fixes, maintenance window guards, and Jeb Dockerfile parity)
+import { assertSigningKeyMatchesBotPk, getWriterEpoch, openTransport } from "../src/homeserver.js";
 import { secretFromEnv } from "../src/keys.js";
 import {
   assertProfilePublishAllowed,

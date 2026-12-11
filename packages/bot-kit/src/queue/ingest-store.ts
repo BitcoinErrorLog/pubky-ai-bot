@@ -40,7 +40,7 @@ export interface IngestStore {
   getCursor(botId: string, nexusUrl: string): Promise<CursorState>;
   setCursor(botId: string, nexusUrl: string, lastTs: number, firstBootDone: boolean): Promise<void>;
   listMaintenanceWindows?(botId: string, nexusUrl: string): Promise<MaintenanceWindow[]>;
-  recordMaintenanceSkip?(mentionKey: string, author: string, botId: string): Promise<void>;
+  recordMaintenanceSkip?(mentionKey: string, author: string, botId: string, sourceUri?: string): Promise<void>;
   get(mentionKey: string): Promise<HandledMentionRow | null>;
   claim(mentionKey: string, author: string, botId: string, sourceUri?: string): Promise<"claimed" | "exists" | "historical">;
   hasActiveWork(mentionKey: string, staleMs: number): Promise<boolean>;
@@ -123,20 +123,22 @@ export async function insertMaintenanceWindow(
 }
 
 /**
- * Record a maintenance-window skip in handled_mentions without enqueuing work
- * or overwriting any prior row for the same mention_key.
+ * Record a maintenance-window skip in handled_mentions under the canonical
+ * `postIdentityKey` while preserving the observed public `source_uri`, without
+ * enqueuing work or overwriting any prior row for the same mention_key.
  */
 export async function recordMaintenanceSkip(
   db: Queryable,
   mentionKey: string,
   author: string,
   botId: string,
+  sourceUri?: string,
 ): Promise<void> {
   await db.query(
-    `INSERT INTO handled_mentions (mention_key, status, author, bot_id, skip_reason)
-       VALUES ($1, 'skipped', $2, $3, 'maintenance_window')
+    `INSERT INTO handled_mentions (mention_key, status, author, bot_id, source_uri, skip_reason)
+       VALUES ($1, 'skipped', $2, $3, $4, 'maintenance_window')
        ON CONFLICT (mention_key) DO NOTHING`,
-    [mentionKey, author, botId],
+    [mentionKey, author, botId, sourceUri ?? null],
   );
 }
 

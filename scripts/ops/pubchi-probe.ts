@@ -200,6 +200,15 @@ export function evaluateProbeCase(
           inconclusive = true;
           routingStatus = "inconclusive";
           failureReason = `inconclusive: c6-draft routing counters regressed across /healthz samples (fallbackDelta=${routingCheck.fallbackDelta}, primaryDelta=${routingCheck.primaryDelta ?? "null"}, totalAnsweredDelta=${routingCheck.totalAnsweredDelta ?? "null"})`;
+        } else if (
+          (routingCheck.totalAnsweredDelta !== undefined && routingCheck.totalAnsweredDelta > 1) ||
+          ((routingCheck.primaryDelta ?? 0) > 0 &&
+            (routingCheck.fallbackDelta > 0 || routingCheck.lastAnsweredRole === "fallback"))
+        ) {
+          // Mixed primary + fallback traffic or concurrent requests cannot uniquely attribute this draft.
+          inconclusive = true;
+          routingStatus = "inconclusive";
+          failureReason = `inconclusive: concurrent or mixed routing traffic cannot attribute c6-draft (primaryDelta=${routingCheck.primaryDelta ?? "null"}, fallbackDelta=${routingCheck.fallbackDelta}, totalAnsweredDelta=${routingCheck.totalAnsweredDelta ?? "null"}, lastAnsweredRole=${routingCheck.lastAnsweredRole ?? "null"})`;
         } else if (routingCheck.fallbackDelta > 0 || routingCheck.lastAnsweredRole === "fallback") {
           routingStatus = "fallback_used";
           failureReason = `c6-draft must use primaryOnly without fallback (fallbackDelta=${routingCheck.fallbackDelta}, lastAnsweredRole=${routingCheck.lastAnsweredRole ?? "null"})`;

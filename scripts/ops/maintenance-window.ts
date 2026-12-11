@@ -5,27 +5,33 @@
  *   snapshot-and-drain [--timeout-ms 120000] [--poll-ms 500]
  *     1. Snapshots pre-maintenance switches + kill_switch idempotently under
  *        the shared transaction-scoped advisory lock.
- *     2. Pauses intake (`consumption`, `weekly`) without flipping global/kill_switch.
- *     3. Polls work_queue, publish_requests, and artifact_tags until drained to 0.
- *     4. Prints JSON including `window_start_ms` (from DB clock) for resume time.
+ *     2. Pauses new mention intake and new weekly scheduling (`consumption`,
+ *        `weekly_schedule`) without flipping `weekly`, `global`, or `kill_switch`
+ *        so already-accepted replies and queued weekly posts drain cleanly.
+ *     3. Polls work_queue, publish_requests, held publishes, artifact_tags,
+ *        and pending collection_rules updates until all reach 0.
+ *     4. Prints JSON including `window_start_ms` derived from the snapshot's
+ *        persisted `captured_at` (identical across retries).
  *
  *   global-pause [--allow-undrained]
  *     Acquires the shared advisory lock, verifies the switch snapshot exists and
- *     queues are drained, then asserts full global pause (switches + kill_switch).
+ *     all queues/holds/pending collections are clear, then asserts full global
+ *     pause (switches + kill_switch).
  *
- *   verify-and-advance --window-start-ms <ms> [--window-end-ms <ms>]
+ *   verify-and-advance [--window-start-ms <ms>] [--window-end-ms <ms>]
  *                      [--bot-pk <z32>] [--nexus-url <url>]
- *     1. Strictly fetches Nexus notifications since cursor_state.last_ts
- *        (failing closed on non-array JSON, malformed entries, or truncation),
- *        verifies all pre-maintenance mentions are accounted for in
- *        handled_mentions (published/skipped) and active work/publish/tag queues
- *        are empty (read-only on failure; zero DB mutations).
- *     2. Atomically records [window_start_ms, window_end_ms] in
- *        public.maintenance_windows (so late-indexed Nexus mentions from during
- *        maintenance are skipped on resume) and advances cursor_state.last_ts
- *        to GREATEST(last_ts, window_end_ms).
- *     3. Fails closed (exit 2, zero DB mutations) if any pre-maintenance mention
- *        is unaccounted for, queues remain active, or pagination truncates.
+ *     1. Verifies the saved maintenance_switch_snapshot (deriving window_start_ms
+ *        from captured_at, or requiring an exact match if --window-start-ms is
+ *        supplied) and active global pause.
+ *     2. Strictly fetches Nexus notifications since cursor_state.last_ts,
+ *        rejects malformed known mention/reply events, honors prior recorded
+ *        maintenance windows, clamps clock-skewed post-maintenance notifications,
+ *        and verifies zero active queues, holds, or pending collection updates.
+ *     3. Atomically rechecks snapshot + global pause + drained queues under the
+ *        advisory lock, records intentional prior-window skips, inserts
+ *        [window_start_ms, window_end_ms] into public.maintenance_windows, and
+ *        advances cursor_state.last_ts.
+ *     4. Fails closed (exit 2, zero DB mutations) on any violation.
  *
  *   restore-switches
  *     Atomically restores exact pre-maintenance switches and kill_switch from
@@ -43,6 +49,7 @@ import {
   assertGlobalPauseWithSnapshot,
   databaseNowMs,
   pauseIntakeForDrain,
+  queuesDrained,
   restoreSwitchesFromSnapshot,
   snapshotSwitchesForMaintenance,
   type Queryable,
@@ -82,7 +89,11 @@ export function classifyMaintenanceCliError(error: unknown): string {
     error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
       ? (error as { code: string }).code
       : "";
-  if (/maintenance_switch_snapshot|queues are still active|invalid maintenance window|exceeds reference clock/i.test(msg)) {
+  if (
+    /maintenance_switch_snapshot|queues are still active|invalid maintenance window|exceeds reference clock|windowStartMs|requires withTransaction|SAVEPOINT/i.test(
+      msg,
+    )
+  ) {
     return "maintenance_precondition_failed";
   }
   if (/notifications_http_|notifications_invalid_/i.test(msg)) {
@@ -168,12 +179,11 @@ async function main(): Promise<void> {
         await ensureSnapshotTable(tx);
         const snap = await snapshotSwitchesForMaintenance(tx);
         await pauseIntakeForDrain(tx);
-        const dbNow = await databaseNowMs(tx);
-        return { snapshot: snap, windowStartMs: dbNow };
+        return { snapshot: snap, windowStartMs: snap.windowStartMs };
       });
       const deadline = Date.now() + timeoutMs;
       let counts = await activeQueueCounts(pool as unknown as Queryable);
-      while (counts.work > 0 || counts.publish > 0 || counts.artifactTags > 0) {
+      while (!queuesDrained(counts)) {
         if (Date.now() >= deadline) {
           process.stdout.write(
             `${JSON.stringify({ ok: false, drained: false, window_start_ms: windowStartMs, active_queues: counts }, null, 2)}\n`,
@@ -211,7 +221,8 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "verify-and-advance") {
-      const windowStartMs = parseIntArg(flagValue(argv, "--window-start-ms"), "--window-start-ms");
+      const explicitStart = flagValue(argv, "--window-start-ms");
+      const windowStartMs = explicitStart !== undefined ? parseIntArg(explicitStart, "--window-start-ms") : undefined;
       const explicitEnd = flagValue(argv, "--window-end-ms");
       const dbNow = await databaseNowMs(pool as unknown as Queryable);
       const windowEndMs = explicitEnd !== undefined ? parseIntArg(explicitEnd, "--window-end-ms") : dbNow;

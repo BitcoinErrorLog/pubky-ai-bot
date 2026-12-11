@@ -594,4 +594,88 @@ describe("DatabaseMigrator advisory lock", () => {
       await store.close();
     }
   }, 30_000);
+
+  it("migrates cleanly both fresh (0 -> 123) and staged upgrade (116 -> 122 -> 123) with zero ID collisions", async () => {
+    const freshDb = `jeb_migfresh123_${Date.now()}`;
+    const upgradeDb = `jeb_migup123_${Date.now()}`;
+    const admin = new pg.Client({ connectionString: adminConnection() });
+    await admin.connect();
+    try {
+      await admin.query(`CREATE DATABASE ${freshDb}`);
+      created.push(freshDb);
+      await admin.query(`CREATE DATABASE ${upgradeDb}`);
+      created.push(upgradeDb);
+    } finally {
+      await admin.end();
+    }
+    const u = new URL(adminUrl.replace(/^postgres(ql)?:\/\//, "http://"));
+    const makeUrl = (name: string) =>
+      `postgres://${u.username}${u.password ? `:${u.password}` : ""}@${u.host}/${name}`;
+    const previousBotPk = process.env.JEB_BOT_PK;
+    process.env.JEB_BOT_PK = "a".repeat(52);
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "jeb-mig-116-122-"));
+    const migSrc = path.join(path.dirname(fileURLToPath(import.meta.url)), "infrastructure/database/migrations");
+    const dir116 = path.join(tmpDir, "to116");
+    const dir122 = path.join(tmpDir, "to122");
+    await fs.promises.mkdir(dir116, { recursive: true });
+    await fs.promises.mkdir(dir122, { recursive: true });
+    const allFiles = (await fs.promises.readdir(migSrc)).filter((f) => f.endsWith(".sql") && !f.startsWith("._"));
+    for (const f of allFiles) {
+      const num = parseInt(f.split("_")[0] ?? "0", 10);
+      if (num <= 116) await fs.promises.copyFile(path.join(migSrc, f), path.join(dir116, f));
+      if (num <= 122) await fs.promises.copyFile(path.join(migSrc, f), path.join(dir122, f));
+    }
+
+    const freshStore = new Store(makeUrl(freshDb));
+    const upgradeStore = new Store(makeUrl(upgradeDb));
+    try {
+      await new DatabaseMigrator(freshStore.pool).runMigrations();
+      const freshHead = await freshStore.pool.query<{ id: number; filename: string }>(
+        "SELECT id, filename FROM public.migrations ORDER BY id DESC LIMIT 1",
+      );
+      expect(freshHead.rows[0]).toEqual({ id: 123, filename: "123_maintenance_windows.sql" });
+
+      await new DatabaseMigrator(upgradeStore.pool, dir116).runMigrations();
+      expect(
+        (await upgradeStore.pool.query<{ max: number }>("SELECT max(id)::int AS max FROM public.migrations")).rows[0]
+          ?.max,
+      ).toBe(116);
+      await new DatabaseMigrator(upgradeStore.pool, dir122).runMigrations();
+      expect(
+        (await upgradeStore.pool.query<{ max: number }>("SELECT max(id)::int AS max FROM public.migrations")).rows[0]
+          ?.max,
+      ).toBe(122);
+      await new DatabaseMigrator(upgradeStore.pool).runMigrations();
+      const upHead = await upgradeStore.pool.query<{ id: number; filename: string }>(
+        "SELECT id, filename FROM public.migrations ORDER BY id DESC LIMIT 1",
+      );
+      expect(upHead.rows[0]).toEqual({ id: 123, filename: "123_maintenance_windows.sql" });
+
+      for (const s of [freshStore, upgradeStore]) {
+        const cols = await s.pool.query<{ table_name: string; column_name: string }>(
+          `SELECT table_name, column_name FROM information_schema.columns
+           WHERE table_schema = 'public'
+             AND ((table_name = 'handled_mentions' AND column_name = 'source_uri')
+               OR (table_name = 'publish_requests' AND column_name IN ('write_target', 'reserving_claims', 'claim_token', 'claim_send_started'))
+               OR (table_name = 'artifact_tags' AND column_name IN ('claim_token', 'claim_send_started')))
+           ORDER BY table_name, column_name`,
+        );
+        expect(cols.rows).toHaveLength(7);
+        const tables = await s.pool.query<{ reg: string | null }>(
+          `SELECT to_regclass('public.maintenance_windows')::text AS reg`,
+        );
+        expect(tables.rows[0]?.reg).toBe("maintenance_windows");
+        const priv = await s.pool.query<{ ok: boolean }>(
+          `SELECT has_table_privilege('public', 'public.maintenance_windows', 'SELECT') AS ok`,
+        );
+        expect(priv.rows[0]?.ok).toBe(true);
+      }
+    } finally {
+      if (previousBotPk === undefined) delete process.env.JEB_BOT_PK;
+      else process.env.JEB_BOT_PK = previousBotPk;
+      await freshStore.close();
+      await upgradeStore.close();
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

@@ -186,6 +186,7 @@ export const REASON_ALLOWLIST = [
   "JEB_WEEKLY_ENABLED",
   "JEB_WEEKLY_TZ",
   "JEB_WEEKLY_TOKEN_CAP",
+  "JEB_SWITCH_WEEKLY_SCHEDULE",
 ] as const;
 
 /** Ingest role: shared vars only (no model key, no admin token, no Scout/web). */

@@ -131,6 +131,18 @@ function assertNoCredentialEnv(instructions, label) {
   }
 }
 
+function isNonRootUser(raw) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const colonIdx = trimmed.indexOf(":");
+  const userPart = (colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed).trim();
+  if (!userPart) return false;
+  if (userPart.toLowerCase() === "root") return false;
+  if (/^[+-]?0+$/.test(userPart)) return false;
+  return true;
+}
+
 function assertJebDockerfile(text, label) {
   const instructions = parseDockerfile(text);
   const stages = splitStages(instructions);
@@ -146,13 +158,17 @@ function assertJebDockerfile(text, label) {
   }
 
   const runtimeUser = stageUser.get("runtime");
-  assert(runtimeUser && runtimeUser !== "root" && runtimeUser !== "0", `${label}: runtime USER must be nonroot`);
+  assert(isNonRootUser(runtimeUser), `${label}: runtime USER must be nonroot, got ${JSON.stringify(runtimeUser)}`);
+  if (stageUser.has("pubchi")) {
+    const pubchiUser = stageUser.get("pubchi");
+    assert(isNonRootUser(pubchiUser), `${label}: pubchi stage USER must be nonroot, got ${JSON.stringify(pubchiUser)}`);
+  }
   const finalStage = stages[stages.length - 1];
   const finalUser =
     lastOf(finalStage.instructions, "USER")?.rest ??
     stageUser.get(finalStage.from.image.toLowerCase()) ??
     null;
-  assert(finalUser && finalUser !== "root" && finalUser !== "0", `${label}: final USER must be nonroot`);
+  assert(isNonRootUser(finalUser), `${label}: final USER must be nonroot, got ${JSON.stringify(finalUser)}`);
 
   const entry = lastOf(finalStage.instructions, "ENTRYPOINT");
   assert(entry?.json?.join(" ") === "node dist/main.js", `${label}: final ENTRYPOINT must be exec-form node dist/main.js`);
@@ -174,7 +190,7 @@ function assertDedicatedDockerfile(text, expectedRole, label) {
   const externalImages = assertPinnedExternalFroms(stages, label, { allowInternalStageRefs: false });
   const finalStage = stages[stages.length - 1];
   const user = lastOf(finalStage.instructions, "USER");
-  assert(user && user.rest !== "root" && user.rest !== "0", `${label}: final USER must be nonroot`);
+  assert(isNonRootUser(user?.rest), `${label}: final USER must be nonroot, got ${JSON.stringify(user?.rest ?? null)}`);
   const entry = lastOf(finalStage.instructions, "ENTRYPOINT");
   assert(entry?.json?.join(" ") === "node dist/main.js", `${label}: ENTRYPOINT must be exec-form node dist/main.js`);
   const cmd = lastOf(finalStage.instructions, "CMD");
@@ -343,14 +359,24 @@ function negativeJebBaseParityFails(validJeb) {
       ),
     "negative test: Jeb Dockerfile referencing undeclared internal stage must be rejected",
   );
-  expectThrows(
-    () =>
-      assertJebDockerfile(
-        validJeb.replace("FROM runtime AS jeb", "FROM runtime AS jeb\nUSER root"),
-        "negative-jeb-root-user",
-      ),
-    "negative test: Jeb Dockerfile switching final stage back to root must be rejected",
-  );
+  for (const rootSpec of ["root", "ROOT", "root:root", "root:1000", "0", "0:0", "0:1000", "0:jeb", "00:1000", "+0:1000", ":1000"]) {
+    expectThrows(
+      () =>
+        assertJebDockerfile(
+          validJeb.replace("FROM runtime AS jeb", `FROM runtime AS jeb\nUSER ${rootSpec}`),
+          `negative-jeb-root-user-${rootSpec}`,
+        ),
+      `negative test: Jeb Dockerfile with USER ${rootSpec} in final stage must be rejected`,
+    );
+    expectThrows(
+      () =>
+        assertJebDockerfile(
+          validJeb.replace("USER jeb", `USER ${rootSpec}`),
+          `negative-jeb-runtime-root-user-${rootSpec}`,
+        ),
+      `negative test: Jeb Dockerfile with USER ${rootSpec} in runtime stage must be rejected`,
+    );
+  }
   expectThrows(
     () =>
       assertJebDockerfile(
@@ -359,6 +385,20 @@ function negativeJebBaseParityFails(validJeb) {
       ),
     "negative test: Jeb Dockerfile missing ONNXRUNTIME_NODE_INSTALL_CUDA=skip must be rejected",
   );
+}
+
+function negativeDedicatedRootUserFails(validRuntime) {
+  for (const rootSpec of ["0:0", "0:1000", "root:root", "root:1000", "0:jeb", "00:1000", ":1000"]) {
+    expectThrows(
+      () =>
+        assertDedicatedDockerfile(
+          validRuntime.replace("USER jeb", `USER ${rootSpec}`),
+          "pubchi",
+          `negative-pubchi-root-user-${rootSpec}`,
+        ),
+      `negative test: Dockerfile.pubchi with USER ${rootSpec} must be rejected`,
+    );
+  }
 }
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -380,6 +420,7 @@ negativeMissingCopyFails();
 negativeWrongRoleFails();
 negativeMissingCudaSkipFails();
 negativeJebBaseParityFails(jeb);
+negativeDedicatedRootUserFails(runtime);
 
 console.log(
   "ok: Dockerfile (base digest parity + CMD --role all), Dockerfile.pubchi (CMD --role pubchi), Dockerfile.pubchi-migrate (CMD --role pubchi-migrate)",
