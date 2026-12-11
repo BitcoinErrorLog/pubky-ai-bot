@@ -17,12 +17,17 @@ export {
   type IngestDeps,
   type IngestStore,
   type CursorState,
+  type MaintenanceWindow,
   type MentionStatus,
   type HandledMentionRow,
 } from "./ingest.js";
 export {
   getCursor,
+  readCursor,
   setCursor,
+  listMaintenanceWindows,
+  insertMaintenanceWindow,
+  recordMaintenanceSkip,
   claim,
   getHandledMention,
   hasActiveWork,
@@ -30,6 +35,26 @@ export {
   enqueueWork,
   type Queryable,
 } from "./queue/ingest-store.js";
+export {
+  JEB_MAINTENANCE_SWITCH_LOCK,
+  DEFAULT_MAX_FUTURE_SKEW_MS,
+  databaseNowMs,
+  notificationEffectiveTimestampMs,
+  isInMaintenanceWindow,
+  isPreMaintenanceNotification,
+  activeQueueCounts,
+  snapshotSwitchesForMaintenance,
+  pauseIntakeForDrain,
+  assertGlobalPauseWithSnapshot,
+  restoreSwitchesFromSnapshot,
+  verifyPreMaintenanceAccounted,
+  advanceCursorForMaintenanceWindow,
+  type NotificationPageClient,
+  type ActiveQueueCounts,
+  type PreMaintenanceAccountedResult,
+  type AdvanceCursorResult,
+  type SwitchSnapshotRow,
+} from "./maintenance.js";
 // end ingest
 
 // nexus
@@ -125,6 +150,7 @@ export {
   applyArtifactTagOne,
   publishOne,
   runPublish,
+  PublishBlockedError,
   TagsBlockedError,
   repliesBlocked,
   proactiveBlocked,
@@ -141,8 +167,14 @@ export {
   claimPublish,
   failExhaustedPublishes,
   failExhaustedArtifactTags,
+  markPublishSendStarted,
+  markArtifactTagSendStarted,
+  reclaimUnstartedStalePublishes,
+  reclaimUnstartedStaleArtifactTags,
   markPublishDone,
   markPublishRetry,
+  markPublishDeferred,
+  PUBLISH_PAUSED_BACKOFF_MS,
   markPublishFailed,
   markPublishFailedAuth,
   markPublishScrubbed,
@@ -162,6 +194,7 @@ export {
   markArtifactTagRevoked,
   markHandledMention,
   type PublishClaimRow,
+  type PublishPausedScopes,
   type PublishRequestInsert,
 } from "./publish/publish-store.js";
 // end publish

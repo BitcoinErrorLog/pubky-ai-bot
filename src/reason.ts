@@ -276,6 +276,7 @@ export async function runReason(cfg: Config): Promise<() => Promise<void>> {
     concurrency: cfg.reasonConcurrency,
     beforeTick: async () => {
       await visualReaper.tick();
+      if (await claimBlocked()) return;
       const deadlineN = await reapDeadlineFallbacks(
         store,
         cfg.replyDeadlineMs,

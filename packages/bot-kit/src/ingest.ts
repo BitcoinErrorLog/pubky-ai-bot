@@ -2,9 +2,10 @@ import type { Server } from "node:http";
 import { withMention } from "./log.js";
 import { mentionKey, postIdentityKey, skipStaleFirstBoot, type Notification } from "./types.js";
 import { awaitWithGrace } from "./shutdown.js";
-import type { IngestStore } from "./queue/ingest-store.js";
+import type { IngestStore, MaintenanceWindow } from "./queue/ingest-store.js";
+import { isInMaintenanceWindow } from "./maintenance.js";
 
-export type { IngestStore, CursorState, MentionStatus, HandledMentionRow } from "./queue/ingest-store.js";
+export type { IngestStore, CursorState, MaintenanceWindow, MentionStatus, HandledMentionRow } from "./queue/ingest-store.js";
 
 export type IngestConfig = {
   botPk?: string;
@@ -79,6 +80,10 @@ export async function runIngest(cfg: IngestConfig, deps: IngestDeps): Promise<()
         lastPollAt = Date.now();
         const filtered = cur.firstBootDone ? items : skipStaleFirstBoot(items, Date.now(), cfg.maxAgeMinutes);
         filtered.sort((a, b) => b.timestamp - a.timestamp);
+        const maintenanceWindows =
+          filtered.length > 0 && store.listMaintenanceWindows
+            ? await store.listMaintenanceWindows(botPk, cfg.nexusUrl)
+            : [];
         const processed: boolean[] = [];
         for (const n of filtered) {
           if (stopped) break;
@@ -92,6 +97,7 @@ export async function runIngest(cfg: IngestConfig, deps: IngestDeps): Promise<()
               cfg.workStaleMs,
               deps.incrementMentions,
               cfg.personaSnapshot,
+              maintenanceWindows,
             ),
           );
         }
@@ -164,9 +170,18 @@ export async function ingestOne(
   workStaleMs = 180_000,
   incrementMentions: (status: "received") => void = () => undefined,
   personaSnapshot?: IngestConfig["personaSnapshot"],
+  maintenanceWindows: readonly MaintenanceWindow[] = [],
+  nowMs?: number,
 ): Promise<boolean> {
   const parsed = mentionKey(n);
   if (!parsed) return true;
+  if (maintenanceWindows.length > 0 && isInMaintenanceWindow(n, maintenanceWindows, nowMs)) {
+    if (!(await store.ping())) return false;
+    const lg = withMention(parsed.key);
+    await store.recordMaintenanceSkip?.(parsed.key, parsed.author, botPk);
+    lg.info({ event: "maintenance_window_skip" }, "skipped mention from maintenance window");
+    return true;
+  }
   incrementMentions("received");
   const key = postIdentityKey(parsed.key);
   const lg = withMention(key);

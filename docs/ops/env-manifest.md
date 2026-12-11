@@ -101,7 +101,7 @@ Legend for "On migration":
 | `JEB_NLQ_TOKEN` | Shared secret for standalone `--role nlq` | **yes** | Unset | Omit unless running `--role nlq` |
 | `JEB_SOURCE_URL`, `JEB_HOW_I_WORK_POST_URI`, `JEB_POLICY_URL`, `JEB_PROFILE_NAME`, `JEB_PROFILE_BIO`, `JEB_PROFILE_STATUS` | Operator profile publishing metadata (`scripts/profile.ts` only; `JEB_SOURCE_URL` populates the bot's public profile source link, not knowledge ingest) | no | See `.env.example` | **template** |
 | `JEB_DRAFTS_ENABLED`, `JEB_PROACTIVE_MAX_PER_DAY`, `JEB_DRAFT_WINDOW_DAYS`, `JEB_DRAFT_WHAT_CHANGED_ENABLED`, `JEB_DRAFT_THREAD_WORTH_READING_ENABLED`, `JEB_DRAFT_THE_DISAGREEMENT_ENABLED`, `JEB_DRAFT_NEW_CONNECTION_ENABLED`, `JEB_DRAFT_PUBKY_EXPLAINED_ENABLED`, `JEB_DRAFT_RELEASE_RADAR_ENABLED` | Proactive draft generator toggles and lookback window (all disabled by default) | no | `0` / `1` / `7` | **template** |
-| `JEB_GITHUB_TOKEN` | Read-only public-repo GitHub token consumed only by the `drafts` CLI (never passed to ingest, reason, or publish) | **yes** | Unset or secret store | **re-issue** or omit until `drafts` CLI is used |
+| `JEB_GITHUB_TOKEN` | Read-only public-repo GitHub token scoped exclusively to the standalone `drafts` CLI/job (strictly excluded from `ingest`, `reason`, `publish`, and Jeb runtime containers; `--role publish` refuses to start if set) | **yes** | Unset on Jeb runtime/publisher | **re-issue** on drafts job only, or omit |
 
 ## 2. Pubchi runtime (`--role pubchi` / `Dockerfile.pubchi`)
 
@@ -162,7 +162,7 @@ if **any** of these 14 names is present (even empty):
 | `JEB_MODEL_API_KEY` | `jeb`, `pubchi`, `jeb-staging`, `pubchi-staging` | Re-issue (separate keys per service recommended) |
 | `PUBCHI_KNOWLEDGE_TOKEN` | `jeb`, `pubchi`, `jeb-staging`, `pubchi-staging` | Re-issue identically per environment; restart Jeb before Pubchi |
 | `ADMIN_TOKEN` | `jeb`, `jeb-staging` | Re-issue |
-| `JEB_GITHUB_TOKEN` | `jeb` (drafts CLI only) | Re-issue or omit |
+| `JEB_GITHUB_TOKEN` | standalone `drafts` job only (never on `jeb` runtime/publisher or `pubchi`) | Re-issue on drafts job only, or omit |
 | `JEB_SIGNUP_TOKEN` | none | Do not copy |
 | `DATABASE_URL` | all services (distinct role per service) | Re-issue per role via `ops/sql/` |
 

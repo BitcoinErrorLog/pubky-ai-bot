@@ -21,7 +21,11 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Store } from "../src/db.js";
+<<<<<<< HEAD
 import { getWriterEpoch, openTransport, publicBotPk } from "../src/homeserver.js";
+=======
+import { assertSigningKeyMatchesBotPk, openTransport } from "../src/homeserver.js";
+>>>>>>> 6c480d5 (ops: pre-cutover verification fixes, maintenance window guards, and Jeb Dockerfile parity)
 import { secretFromEnv } from "../src/keys.js";
 import {
   assertProfilePublishAllowed,
@@ -58,7 +62,8 @@ async function main(): Promise<void> {
   assertProfilePublishAllowed({ contractMode: process.env.JEB_CONTRACT_MODE === "1", repliesSwitchOn: false });
 
   const secret = dryRun ? trySecret() : secretFromEnv();
-  const botPk = secret ? publicBotPk(secret) : process.env.JEB_BOT_PK?.trim();
+  const configuredBotPk = process.env.JEB_BOT_PK?.trim();
+  const botPk = secret ? assertSigningKeyMatchesBotPk(secret, configuredBotPk) : configuredBotPk;
   if (!botPk || !/^[a-z0-9]{52}$/.test(botPk)) {
     throw new Error("bot id unknown: set key material (publisher env) or JEB_BOT_PK");
   }
@@ -131,6 +136,7 @@ async function main(): Promise<void> {
     signupToken: process.env.JEB_SIGNUP_TOKEN?.trim() || undefined,
     testnet: process.env.JEB_TESTNET === "1",
     ...writerConfig,
+    expectedBotPk: configuredBotPk,
   });
   if (await getWriterEpoch(transport) !== epoch) throw new Error("writer epoch changed before publishing profile");
   if (epoch === "v1") {
