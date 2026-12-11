@@ -777,7 +777,7 @@ export async function publishOne(
     : undefined;
 
   const published = await withSession(async () => {
-    if (await hardPauseActive(store, cfg, hooks.envSwitchOn)) {
+    if ((await hardPauseActive(store, cfg, hooks.envSwitchOn)) || (await personaStageBlocked(hooks, "replies"))) {
       throw new PublishBlockedError("replies switch on");
     }
     const currentPause = row.reconcile_only ? null : await pausedWriteReason();

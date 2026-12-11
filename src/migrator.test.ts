@@ -640,6 +640,17 @@ describe("DatabaseMigrator advisory lock", () => {
         (await upgradeStore.pool.query<{ max: number }>("SELECT max(id)::int AS max FROM public.migrations")).rows[0]
           ?.max,
       ).toBe(116);
+
+      // Stage C1 pause-drain + global-pause SQL must work cleanly on a legacy
+      // schema-116 DB (before 122_publish_holds.sql adds collection_rules.pending_items),
+      // survive the 116 -> 122 -> 123 migration with its snapshot intact, and restore cleanly.
+      const opsSqlDir = path.resolve(process.cwd(), "ops/sql");
+      await upgradeStore.pool.query(
+        "INSERT INTO public.switches (name, on_flag) VALUES ('proactive', TRUE) ON CONFLICT (name) DO UPDATE SET on_flag = TRUE",
+      );
+      await upgradeStore.pool.query(await fs.promises.readFile(path.join(opsSqlDir, "maintenance-pause-drain.sql"), "utf8"));
+      await upgradeStore.pool.query(await fs.promises.readFile(path.join(opsSqlDir, "maintenance-global-pause.sql"), "utf8"));
+
       await new DatabaseMigrator(upgradeStore.pool, dir122).runMigrations();
       expect(
         (await upgradeStore.pool.query<{ max: number }>("SELECT max(id)::int AS max FROM public.migrations")).rows[0]
@@ -650,6 +661,14 @@ describe("DatabaseMigrator advisory lock", () => {
         "SELECT id, filename FROM public.migrations ORDER BY id DESC LIMIT 1",
       );
       expect(upHead.rows[0]).toEqual({ id: 123, filename: "123_maintenance_windows.sql" });
+
+      await upgradeStore.pool.query(
+        await fs.promises.readFile(path.join(opsSqlDir, "maintenance-restore-switches.sql"), "utf8"),
+      );
+      const restored = await upgradeStore.pool.query<{ name: string; on_flag: boolean }>(
+        "SELECT name, on_flag FROM public.switches ORDER BY name",
+      );
+      expect(restored.rows).toEqual([{ name: "proactive", on_flag: true }]);
 
       for (const s of [freshStore, upgradeStore]) {
         const cols = await s.pool.query<{ table_name: string; column_name: string }>(

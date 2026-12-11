@@ -52,6 +52,19 @@ SELECT
   (SELECT COUNT(*) FROM public.publish_requests WHERE status IN ('queued', 'retry', 'publishing')) AS active_publish,
   (SELECT COUNT(*) FROM public.publish_requests WHERE status = 'held') AS held_publishes,
   (SELECT COUNT(*) FROM public.artifact_tags WHERE status IN ('queued', 'retry', 'publishing', 'revoking')) AS active_artifact_tags,
-  (SELECT COUNT(*) FROM public.collection_rules WHERE cardinality(pending_items) > 0) AS pending_collection_updates;
+  CASE
+    WHEN EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'collection_rules' AND column_name = 'pending_items'
+    ) THEN (
+      SELECT COUNT(*) FROM public.collection_rules
+      WHERE CASE
+        WHEN jsonb_typeof(to_jsonb(collection_rules)->'pending_items') = 'array'
+          THEN jsonb_array_length(to_jsonb(collection_rules)->'pending_items')
+        ELSE 0
+      END > 0
+    )
+    ELSE 0
+  END AS pending_collection_updates;
 
 COMMIT;

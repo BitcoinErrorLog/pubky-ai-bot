@@ -37,7 +37,13 @@ BEGIN
   SELECT COUNT(*) INTO active_publish FROM public.publish_requests WHERE status IN ('queued', 'retry', 'publishing');
   SELECT COUNT(*) INTO held_publishes FROM public.publish_requests WHERE status = 'held';
   SELECT COUNT(*) INTO active_tags FROM public.artifact_tags WHERE status IN ('queued', 'retry', 'publishing', 'revoking');
-  SELECT COUNT(*) INTO pending_collections FROM public.collection_rules WHERE cardinality(pending_items) > 0;
+  pending_collections := 0;
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'collection_rules' AND column_name = 'pending_items'
+  ) THEN
+    EXECUTE 'SELECT COUNT(*) FROM public.collection_rules WHERE cardinality(pending_items) > 0' INTO pending_collections;
+  END IF;
 
   IF active_work > 0 OR active_publish > 0 OR held_publishes > 0 OR active_tags > 0 OR pending_collections > 0 THEN
     RAISE EXCEPTION 'queues are not drained yet (work=%, publish=%, held=%, artifact_tags=%, pending_collections=%); wait for drain and resolve holds before global pause',
