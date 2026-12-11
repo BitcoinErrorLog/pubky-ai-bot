@@ -906,6 +906,23 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
     if (stopped) return;
     tickInFlight = (async () => {
       try {
+        const staleMs = cfg.publishStaleMs ?? 120_000;
+        const hardPaused = await hardPauseActive(store, cfg, hooks.envSwitchOn);
+
+        // Recover stale interrupted claims that never reached a send attempt
+        // BEFORE terminal exhaustion, even while hard-paused or if the
+        // operator resumed before the stale threshold expired.
+        await store.reclaimUnstartedStalePublishes?.(staleMs);
+        await store.reclaimUnstartedStaleArtifactTags?.(staleMs);
+
+        // Hard pause (`JEB_DISABLED=1`, `global`, `kill_switch`) skips ALL
+        // transport/homeserver/Nexus network I/O (including reauth and
+        // writerEpoch probes).
+        if (hardPaused) {
+          nextEpochProbeAt = 0;
+          return;
+        }
+
         if (!authFailed || await renewSession()) {
           if (Date.now() >= nextEpochProbeAt) {
             await getWriterEpoch(transport);
@@ -914,42 +931,32 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
             epochPaused = false;
           }
 
-          const staleMs = cfg.publishStaleMs ?? 120_000;
-          const hardPaused = await hardPauseActive(store, cfg, hooks.envSwitchOn);
           const fleetRepliesPaused = await repliesBlocked(store, cfg, hooks.envSwitchOn);
           const personaRepliesPaused = await personaStageBlocked(hooks, "replies");
-          const proactivePaused = hardPaused || (await proactiveBlocked(store, cfg, hooks.envSwitchOn));
-          const weeklyPaused = hardPaused || (await weeklyBlocked(store, cfg, hooks.envSwitchOn));
-          const collectionsPaused = hardPaused || (await collectionsBlocked(store, cfg, hooks.envSwitchOn));
+          const proactivePaused = await proactiveBlocked(store, cfg, hooks.envSwitchOn);
+          const weeklyPaused = await weeklyBlocked(store, cfg, hooks.envSwitchOn);
+          const collectionsPaused = await collectionsBlocked(store, cfg, hooks.envSwitchOn);
           const personaTagsPaused = await personaStageBlocked(hooks, "tags");
 
           // Unified pause predicates shared across recovery, exhaustion, claim, and PUT:
-          const replyTagsPaused = hardPaused || fleetRepliesPaused || personaTagsPaused;
-          const artifactTagsPaused = hardPaused || fleetRepliesPaused || proactivePaused || personaTagsPaused;
+          const replyTagsPaused = fleetRepliesPaused || personaTagsPaused;
+          const artifactTagsPaused = fleetRepliesPaused || proactivePaused || personaTagsPaused;
 
-          // Recover stale interrupted claims that never reached a send attempt
-          // BEFORE terminal exhaustion, even if the operator resumed before
-          // the stale threshold expired.
-          await store.reclaimUnstartedStalePublishes?.(staleMs);
-          await store.reclaimUnstartedStaleArtifactTags?.(staleMs);
-
-          if (!hardPaused) {
-            await store.failExhaustedPublishes(cfg.maxPublishAttempts, cfg.publishStaleMs);
-          }
+          await store.failExhaustedPublishes(cfg.maxPublishAttempts, cfg.publishStaleMs);
           if (!artifactTagsPaused) {
             await store.failExhaustedArtifactTags(hooks.tagMaxAttempts, cfg.publishStaleMs);
           }
 
           const row =
-            hardPaused || personaRepliesPaused
+            personaRepliesPaused
               ? null
               : await store.claimPublish(cfg.maxPublishAttempts, cfg.publishStaleMs, {
-                  hardPaused,
+                  hardPaused: false,
                   replies: fleetRepliesPaused,
                   proactive: proactivePaused,
                   weekly: weeklyPaused,
                   collections: collectionsPaused,
-                  allowConfirmWithTarget: !hardPaused && !personaRepliesPaused,
+                  allowConfirmWithTarget: !personaRepliesPaused,
                 });
           if (row) {
             try {
@@ -1037,7 +1044,9 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
           if (!epochPaused) log.warn({ err: error.message }, "writer epoch unavailable; pausing publish and tag queues");
           epochPaused = true;
           nextEpochProbeAt = 0;
-          if (error.sessionAuthRequired) await renewSession();
+          if (error.sessionAuthRequired && !(await hardPauseActive(store, cfg, hooks.envSwitchOn))) {
+            await renewSession();
+          }
         }
       }
     })();

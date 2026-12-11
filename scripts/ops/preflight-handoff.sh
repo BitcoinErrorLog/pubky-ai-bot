@@ -419,6 +419,14 @@ if [ -n "${JEB_DATABASE_URL:-}" ]; then
       fi
     done
 
+    for t in maintenance_windows publisher_history_cutover; do
+      if g="$(psqlq "$JEB_DATABASE_URL" "select has_table_privilege('public','public.$t','SELECT')")" && [ "$g" = "t" ]; then
+        ok "jeb table $t PUBLIC SELECT granted"
+      else
+        bad "jeb table $t PUBLIC SELECT ($(db_err_code privilege_missing))"
+      fi
+    done
+
     if held="$(psqlq "$JEB_DATABASE_URL" "select count(*) from public.publish_requests where status='held'")" && [ "$held" = "0" ]; then
       ok "jeb held_publishes=0"
     elif [ -n "${held:-}" ] && [[ "$held" =~ ^[0-9]+$ ]]; then

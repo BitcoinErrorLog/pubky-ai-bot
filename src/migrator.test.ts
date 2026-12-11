@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,20 @@ import pg from "pg";
 import { afterAll, describe, expect, it } from "vitest";
 import { DatabaseMigrator } from "./infrastructure/database/migrator.js";
 import { Store } from "./db.js";
+
+function findPgBinary(name: "pg_dump" | "pg_restore"): string {
+  const candidates = [
+    `/opt/homebrew/opt/postgresql@17/bin/${name}`,
+    `/opt/homebrew/opt/postgresql@16/bin/${name}`,
+    `/usr/lib/postgresql/17/bin/${name}`,
+    `/usr/lib/postgresql/16/bin/${name}`,
+    name,
+  ];
+  for (const bin of candidates) {
+    if (bin === name || fs.existsSync(bin)) return bin;
+  }
+  return name;
+}
 
 const adminUrl = process.env.DATABASE_URL ?? "postgres://johncarvalho@127.0.0.1:5432/jeb_vitest";
 
@@ -694,6 +709,115 @@ describe("DatabaseMigrator advisory lock", () => {
       else process.env.JEB_BOT_PK = previousBotPk;
       await freshStore.close();
       await upgradeStore.close();
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("head-123 pg_dump -Fc + pg_restore --no-acl strips PUBLIC SELECT grants; bootstrap-jeb-grants.sql and DatabaseMigrator both restore least-privilege ingest access", async () => {
+    const stamp = Date.now();
+    const srcDb = `jeb_noacl_src_${stamp}`;
+    const dstDb = `jeb_noacl_dst_${stamp}`;
+    const ingestRole = `jeb_noacl_ingest_${stamp}`;
+    const previousBotPk = process.env.JEB_BOT_PK;
+    process.env.JEB_BOT_PK = "9o6xrx8wgqu48dmb47uep6w3dgbwdnf5jgw83gbeuxg9yi7x444y";
+
+    const admin = new pg.Client({ connectionString: adminConnection() });
+    await admin.connect();
+    try {
+      for (const name of [srcDb, dstDb]) {
+        await admin.query(`DROP DATABASE IF EXISTS ${name}`);
+        await admin.query(`CREATE DATABASE ${name}`);
+        created.push(name);
+      }
+      await admin.query(`CREATE ROLE ${ingestRole} NOLOGIN`);
+    } finally {
+      await admin.end();
+    }
+
+    const u = new URL(adminUrl.replace(/^postgres(ql)?:\/\//, "http://"));
+    const makeUrl = (name: string) =>
+      `postgres://${u.username}${u.password ? `:${u.password}` : ""}@${u.host}/${name}`;
+
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "jeb-noacl-test-"));
+    const dumpFile = path.join(tmpDir, "head123.dump");
+    const srcStore = new Store(makeUrl(srcDb));
+    const dstStore = new Store(makeUrl(dstDb));
+    try {
+      // 1. Migrate source DB to head 123 (includes migrations 119 + 123 PUBLIC SELECT grants).
+      await new DatabaseMigrator(srcStore.pool).runMigrations();
+      await srcStore.pool.query(
+        `INSERT INTO public.maintenance_windows (bot_id, nexus_url, started_at_ms, ended_at_ms)
+         VALUES ('bot1', 'http://nexus.invalid', 1700000000000, 1700000060000)`,
+      );
+
+      // 2. Dump source and restore into destination with --no-owner --no-acl (exact Stage C3 / Rollback flags).
+      execFileSync(findPgBinary("pg_dump"), ["-Fc", "-f", dumpFile, makeUrl(srcDb)], { stdio: "pipe" });
+      execFileSync(
+        findPgBinary("pg_restore"),
+        ["--no-owner", "--no-acl", "--no-comments", "--exit-on-error", "-d", makeUrl(dstDb), dumpFile],
+        { stdio: "pipe" },
+      );
+
+      // Verify restored ledger is already at head 123 and grant typical least-privilege ingest access
+      // (WITHOUT explicit grants on maintenance_windows or publisher_history_cutover).
+      const head = await dstStore.pool.query<{ max: number }>("SELECT max(id)::int AS max FROM public.migrations");
+      expect(head.rows[0]?.max).toBe(123);
+      await dstStore.pool.query(`GRANT USAGE ON SCHEMA public TO ${ingestRole}`);
+      await dstStore.pool.query(
+        `GRANT SELECT, INSERT, UPDATE ON public.cursor_state, public.handled_mentions, public.work_queue TO ${ingestRole}`,
+      );
+      await dstStore.pool.query(`GRANT SELECT ON public.switches, public.kill_switch, public.publish_requests TO ${ingestRole}`);
+
+      const assertRoleSelect = async (expectAllowed: boolean) => {
+        const client = await dstStore.pool.connect();
+        try {
+          await client.query(`SET ROLE ${ingestRole}`);
+          for (const tbl of ["maintenance_windows", "publisher_history_cutover"]) {
+            if (expectAllowed) {
+              const r = await client.query(`SELECT count(*)::int AS n FROM public.${tbl}`);
+              expect(Number(r.rows[0]?.n)).toBeGreaterThanOrEqual(0);
+            } else {
+              await expect(client.query(`SELECT count(*) FROM public.${tbl}`)).rejects.toThrow(/permission denied/i);
+            }
+          }
+        } finally {
+          await client.query("RESET ROLE").catch(() => undefined);
+          client.release();
+        }
+      };
+
+      // 3. Prove --no-acl stripped BOTH PUBLIC SELECT grants on the restored head-123 DB.
+      await assertRoleSelect(false);
+
+      // 4. Prove ops/sql/bootstrap-jeb-grants.sql restores BOTH grants idempotently.
+      const grantsSql = await fs.promises.readFile(
+        path.resolve(process.cwd(), "ops/sql/bootstrap-jeb-grants.sql"),
+        "utf8",
+      );
+      await dstStore.pool.query(grantsSql);
+      await assertRoleSelect(true);
+
+      // 5. Revoke again (simulating another head-123 --no-acl restore with 0 pending migrations)
+      //    and prove DatabaseMigrator.runMigrations() also heals BOTH grants independently of the ledger.
+      await dstStore.pool.query("REVOKE SELECT ON public.maintenance_windows FROM PUBLIC");
+      await dstStore.pool.query("REVOKE SELECT ON public.publisher_history_cutover FROM PUBLIC");
+      await assertRoleSelect(false);
+      await new DatabaseMigrator(dstStore.pool).runMigrations();
+      await assertRoleSelect(true);
+    } finally {
+      if (previousBotPk === undefined) delete process.env.JEB_BOT_PK;
+      else process.env.JEB_BOT_PK = previousBotPk;
+      await dstStore.pool.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${ingestRole}`).catch(() => undefined);
+      await dstStore.pool.query(`REVOKE USAGE ON SCHEMA public FROM ${ingestRole}`).catch(() => undefined);
+      await srcStore.close();
+      await dstStore.close();
+      const dropAdmin = new pg.Client({ connectionString: adminConnection() });
+      await dropAdmin.connect();
+      try {
+        await dropAdmin.query(`DROP ROLE IF EXISTS ${ingestRole}`);
+      } finally {
+        await dropAdmin.end();
+      }
       await fs.promises.rm(tmpDir, { recursive: true, force: true });
     }
   }, 30_000);

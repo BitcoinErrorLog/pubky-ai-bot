@@ -31,7 +31,9 @@
  *        advisory lock, records intentional prior-window skips, inserts
  *        [window_start_ms, window_end_ms] into public.maintenance_windows, and
  *        advances cursor_state.last_ts.
- *     4. Fails closed (exit 2, zero DB mutations) on any violation.
+ *     4. Fails closed with zero DB mutations on any violation (exit 2 when
+ *        verification returns `advanced: false`; exit 1 on missing/invalid
+ *        preconditions, arguments, or DB/Nexus transport errors).
  *
  *   restore-switches
  *     Atomically restores exact pre-maintenance switches and kill_switch from
@@ -162,6 +164,23 @@ async function ensureWindowsTable(tx: Queryable): Promise<void> {
        CHECK (started_at_ms >= 0 AND ended_at_ms >= started_at_ms)
      )`,
   );
+  await tx.query(
+    `CREATE INDEX IF NOT EXISTS idx_maintenance_windows_bot_nexus_end
+       ON public.maintenance_windows (bot_id, nexus_url, ended_at_ms DESC)`,
+  );
+  await tx.query(`
+    DO $$
+    DECLARE
+      tbl TEXT;
+    BEGIN
+      FOREACH tbl IN ARRAY ARRAY['publisher_history_cutover', 'maintenance_windows'] LOOP
+        IF to_regclass('public.' || tbl) IS NOT NULL
+           AND NOT has_table_privilege('public', 'public.' || tbl, 'SELECT') THEN
+          EXECUTE format('GRANT SELECT ON public.%I TO PUBLIC', tbl);
+        END IF;
+      END LOOP;
+    END $$;
+  `);
 }
 
 async function main(): Promise<void> {

@@ -2695,6 +2695,183 @@ describe("pre-cutover publisher safety: pause deferral, identity check, and secr
     }
   });
 
+  it("hard pause (JEB_DISABLED=1, global, kill_switch) skips writerEpoch() and reauth() with zero transport I/O, even from authFailed state, and resumes cleanly", async () => {
+    await failQueuedPublish(store);
+    const key = "pubky://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz/pub/pubky.app/posts/HARDPAUSEIO01";
+    await store.pool.query("DELETE FROM publish_requests WHERE mention_key = $1", [key]);
+    await store.pool.query("DELETE FROM evidence WHERE mention_key = $1", [key]);
+    await store.pool.query("DELETE FROM handled_mentions WHERE mention_key = $1", [key]);
+
+    expect(await store.claim(key, "author", "bot")).toBe("claimed");
+    const evId = await store.insertEvidence({
+      mentionKey: key,
+      intent: "answer",
+      toolTrace: personaSnapshotTrace(personaWorkSnapshot(persona)),
+      sources: [],
+      model: "canned",
+      tokens: 1,
+      latencyMs: 1,
+    });
+    await store.insertPublishRequest({
+      mentionKey: key,
+      parentUri: key,
+      content: "must wait until hard pause clears without any transport I/O",
+      evidenceId: evId,
+    });
+
+    const modes = [
+      { label: "JEB_DISABLED=1", disabledEnv: true, setDb: async () => undefined },
+      { label: "switches.global", disabledEnv: false, setDb: async () => store.setSwitch("global", true) },
+      {
+        label: "kill_switch",
+        disabledEnv: false,
+        setDb: async () => {
+          await store.pool.query("UPDATE kill_switch SET disabled = TRUE WHERE id = 1");
+        },
+      },
+    ];
+
+    try {
+      for (const mode of modes) {
+        await store.setSwitch("global", false);
+        await store.pool.query("UPDATE kill_switch SET disabled = FALSE WHERE id = 1");
+        await mode.setDb();
+
+        let writerEpochCalls = 0;
+        let reauthCalls = 0;
+        let getCalls = 0;
+        let listCalls = 0;
+        const t = new FakeTransport();
+        t.writerEpoch = async () => {
+          writerEpochCalls += 1;
+          return "v0";
+        };
+        t.reauth = async () => {
+          reauthCalls += 1;
+        };
+        t.getJson = async () => {
+          getCalls += 1;
+          return null;
+        };
+        t.listPosts = async () => {
+          listCalls += 1;
+          return [];
+        };
+
+        const stop = await runPublish(
+          {
+            disabledEnv: mode.disabledEnv,
+            maxPublishAttempts: 5,
+            publishStaleMs: 120_000,
+            selfTags: false,
+            databaseUrl: url,
+            nexusUrl: "https://nexus.staging.pubky.app",
+            writerEpoch: "v0" as const,
+            secretKeyHex: "00".repeat(32),
+            appUrl: "https://pubky.app",
+          } as Config,
+          { transport: t },
+        );
+        try {
+          await new Promise((r) => setTimeout(r, 250));
+          expect(writerEpochCalls, `${mode.label}: writerEpoch must not run`).toBe(0);
+          expect(reauthCalls, `${mode.label}: reauth must not run`).toBe(0);
+          expect(getCalls, `${mode.label}: getJson must not run`).toBe(0);
+          expect(listCalls, `${mode.label}: listPosts must not run`).toBe(0);
+          expect(t.puts, `${mode.label}: putJson must not run`).toBe(0);
+        } finally {
+          await stop();
+        }
+      }
+
+      // Now prove an already-authFailed publisher stops calling reauth() and writerEpoch()
+      // across multiple WRITER_EPOCH_PROBE_MS cycles while hard-paused, and resumes cleanly when cleared.
+      vi.useFakeTimers();
+      const mockStore = new Store(url);
+      let globalPaused = false;
+      vi.spyOn(mockStore, "migrate").mockResolvedValue();
+      vi.spyOn(mockStore, "killSwitchOn").mockResolvedValue(false);
+      vi.spyOn(mockStore, "globalSwitchOn").mockImplementation(async () => globalPaused);
+      vi.spyOn(mockStore, "switchOn").mockImplementation(async (name) => (name === "global" ? globalPaused : false));
+      vi.spyOn(mockStore, "reclaimUnstartedStalePublishes").mockResolvedValue(0);
+      vi.spyOn(mockStore, "reclaimUnstartedStaleArtifactTags").mockResolvedValue(0);
+      vi.spyOn(mockStore, "failExhaustedPublishes").mockResolvedValue(0);
+      vi.spyOn(mockStore, "failExhaustedArtifactTags").mockResolvedValue(0);
+      const claimSpy = vi.spyOn(mockStore, "claimPublish").mockResolvedValue(null);
+      vi.spyOn(mockStore, "claimPendingTags").mockResolvedValue(null);
+      vi.spyOn(mockStore, "claimPendingArtifactTag").mockResolvedValue(null);
+
+      let writerEpochCalls = 0;
+      let reauthCalls = 0;
+      let failAuth = true;
+      const t = new FakeTransport();
+      t.writerEpoch = async () => {
+        writerEpochCalls += 1;
+        if (failAuth) throw { data: { statusCode: 401 } };
+        return "v0";
+      };
+      t.reauth = async () => {
+        reauthCalls += 1;
+        if (failAuth) throw new Error("reauth blocked while testing authFailed");
+      };
+
+      const stop = await runPublishLoop(
+        {
+          disabledEnv: false,
+          maxPublishAttempts: 5,
+          publishStaleMs: 120_000,
+          selfTags: false,
+          databaseUrl: url,
+          nexusUrl: "https://nexus.staging.pubky.app",
+          writerEpoch: "v0",
+        },
+        {
+          transport: t,
+          createStore: () => mockStore,
+          hooks: createRunPublishHooks(() => null),
+          listenHealth: () => {
+            throw new Error("unexpected health listener");
+          },
+          listenAdmin: () => {
+            throw new Error("unexpected admin listener");
+          },
+          closeServer: async () => undefined,
+        },
+      );
+      try {
+        // Initial unpaused tick hits 401 on writerEpoch -> invokes renewSession -> sets authFailed=true.
+        await vi.advanceTimersByTimeAsync(0);
+        expect(writerEpochCalls).toBe(1);
+        expect(reauthCalls).toBe(1);
+        expect(claimSpy).not.toHaveBeenCalled();
+
+        // Engage hard pause; across 3 full WRITER_EPOCH_PROBE_MS cycles, zero reauth or writerEpoch calls may occur.
+        globalPaused = true;
+        await vi.advanceTimersByTimeAsync(WRITER_EPOCH_PROBE_MS * 3);
+        expect(writerEpochCalls).toBe(1);
+        expect(reauthCalls).toBe(1);
+        expect(claimSpy).not.toHaveBeenCalled();
+
+        // Clear hard pause and allow auth to succeed; next probe cycle reauthenticates, confirms writerEpoch, and claims.
+        failAuth = false;
+        globalPaused = false;
+        await vi.advanceTimersByTimeAsync(WRITER_EPOCH_PROBE_MS);
+        expect(reauthCalls).toBe(2);
+        expect(writerEpochCalls).toBe(2);
+        expect(claimSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        await stop();
+        vi.useRealTimers();
+      }
+    } finally {
+      await store.setSwitch("global", false);
+      await store.pool.query("UPDATE kill_switch SET disabled = FALSE WHERE id = 1");
+      await store.pool.query("DELETE FROM publish_requests WHERE mention_key = $1", [key]);
+      await store.pool.query("DELETE FROM evidence WHERE mention_key = $1", [key]);
+      await store.pool.query("DELETE FROM handled_mentions WHERE mention_key = $1", [key]);
+    }
+  });
+
   it.each([
     ["JEB_GITHUB_TOKEN", "test-github-token-forbidden"],
     ["JEB_GITHUB_TOKEN", ""],
