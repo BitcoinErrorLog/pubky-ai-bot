@@ -9,7 +9,7 @@ import {
   userTagsSchema,
   influencersSchema,
 } from "../nexus-schema.js";
-import { parsePostUri, type Notification, type PostView, type UserDetails } from "../types.js";
+import { parsePostUri, postIdentityKey, samePost, type Notification, type PostView, type UserDetails } from "../types.js";
 
 export type StreamSorting = "timeline" | "total_engagement";
 
@@ -37,6 +37,19 @@ export interface TagSearchHit {
 }
 
 export type Influencer = z.infer<typeof influencersSchema>[number];
+
+export function parsePostView(body: unknown): PostView | null {
+  const view = postViewSchema.safeParse(body);
+  if (!view.success) return null;
+  const { details } = view.data;
+  if (details.uri !== details.uri.trim()) return null;
+  try {
+    const { author, postId } = parsePostUri(details.uri);
+    return author === details.author && postId === details.id ? view.data : null;
+  } catch {
+    return null;
+  }
+}
 
 export class Nexus {
   constructor(
@@ -76,8 +89,8 @@ export class Nexus {
     const { status, body } = await fetchJson(url, this.timeoutMs);
     if (status === 404) return null;
     if (status !== 200) throw new Error(`post ${status}`);
-    const view = postViewSchema.safeParse(body);
-    return view.success ? (view.data as PostView) : null;
+    const view = parsePostView(body);
+    return view && samePost(view.details.uri, uri) ? view : null;
   }
 
   async userDetails(id: string, signal?: AbortSignal): Promise<UserDetails | null> {
@@ -165,8 +178,8 @@ export class Nexus {
     if (!Array.isArray(body)) return [];
     const out: PostView[] = [];
     for (const item of body) {
-      const view = postViewSchema.safeParse(item);
-      if (view.success) out.push(view.data as PostView);
+      const view = parsePostView(item);
+      if (view) out.push(view);
     }
     return out;
   }
@@ -238,16 +251,22 @@ export async function walkAncestors(
   max = 25,
 ): Promise<{ chain: PostView[]; unresolvedParent: boolean }> {
   const chain: PostView[] = [leaf];
-  const seen = new Set<string>([leaf.details.uri]);
+  const seen = new Set<string>([postIdentityKey(leaf.details.uri)]);
   let current = leaf;
   while (chain.length < max) {
     const parent = current.relationships?.replied;
     if (!parent) return { chain, unresolvedParent: false };
-    if (seen.has(parent)) break;
+    let key: string;
+    try {
+      key = postIdentityKey(parent);
+    } catch {
+      return { chain, unresolvedParent: true };
+    }
+    if (seen.has(key)) break;
     const next = await nexus.post(parent);
     if (!next) return { chain, unresolvedParent: true };
     chain.push(next);
-    seen.add(next.details.uri);
+    seen.add(key);
     current = next;
   }
   return { chain, unresolvedParent: false };

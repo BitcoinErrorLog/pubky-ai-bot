@@ -70,7 +70,7 @@ describe("replace_post_id round-trip", () => {
     const row = await local.claimPublish(5);
     expect(row?.mention_key).toBe(key);
     expect(row?.replace_post_id).toBe("0035N9BXXT9VG");
-    await local.markPublishDone(row!.id);
+    await local.markPublishDone(row!.id, { attempt: row!.attempts });
     await local.supersedePublishForReplace(key);
     expect(
       await local.insertPublishRequest({

@@ -4,12 +4,14 @@ import {
   MOONSHOT_BASE_URL,
   OLLAMA_BASE_URL,
 } from "./bot-kit/brain/index.js";
+import { writerConfigFromEnv } from "./writer-config.js";
 import { secretFromEnv } from "./keys.js";
 import { log } from "./log.js";
 import { SECRET_SCRUB_RULES } from "./secret-scrub.js";
 
 const schema = z.object({
   nexusUrl: z.string().url(),
+  writerEpoch: z.enum(["v0", "v1"]),
   homeserverPk: z.string(),
   signupToken: z.string().optional(),
   secretKeyHex: z.string().regex(/^[0-9a-f]{64}$/),
@@ -277,7 +279,7 @@ export function configFromProcessEnv(opts?: { requireSecret: boolean; role?: Con
   const adminPortRaw = process.env.JEB_ADMIN_PORT;
   const canned = process.env.JEB_CANNED_REPLY;
   const role = opts?.role ?? parseRole();
-  const nexusUrl = process.env.JEB_NEXUS_URL?.trim() || "https://nexus.staging.pubky.app";
+  const { writerEpoch, nexusUrl } = writerConfigFromEnv();
   const imageCdnUrl =
     process.env.JEB_IMAGE_CDN_URL?.trim().replace(/\/$/, "") || `${new URL(nexusUrl).origin}/static`;
   const imageAllowedHosts = new Set(
@@ -295,6 +297,7 @@ export function configFromProcessEnv(opts?: { requireSecret: boolean; role?: Con
         ? process.env.JEB_DB_URL_INGEST
         : undefined;
   const cfg = parseSafe({
+    writerEpoch,
     nexusUrl,
     homeserverPk: process.env.JEB_HOMESERVER?.trim() || "",
     signupToken: process.env.JEB_SIGNUP_TOKEN?.trim() || undefined,

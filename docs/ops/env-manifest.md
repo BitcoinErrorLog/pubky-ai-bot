@@ -41,6 +41,7 @@ Legend for "On migration":
 | `JEB_SKIP_MIGRATIONS` | Set `1` only when Jeb migrations are executed externally before boot | no | Unset (`0`) | Template |
 | `JEB_HOMESERVER` | Pubky homeserver public key the publisher writes to | no | `8um71us3fyw6h8wbcxb5ar3rwusy1a6u49956ikzojg3gcwd1dty` (prod); see staging template | **template** |
 | `JEB_SIGNUP_TOKEN` | Single-use homeserver signup token (needed only when creating a new bot account) | **yes** | Unset | Do not copy |
+| `JEB_WRITER_EPOCH` | Social format for Jeb's own writes. Match the account epoch on every writer and the weekly producer. | no | `v0` until the account is migrated, then `v1` | **verify** against the [migration checklist](../../README.md#recover-a-pending-publish-during-migration) |
 | `JEB_NEXUS_URL` | Pubky Nexus HTTPS base URL | no | `https://nexus.pubky.app` (prod), `https://nexus.staging.pubky.app` (staging) | **template** |
 | `JEB_NEXUS_TIMEOUT_MS` | Nexus HTTP request timeout (ms) | no | `10000` | **template** |
 | `JEB_TESTNET` | `1` for local Pubky testnet only; `0` in staging/production | no | `0` | **template** |

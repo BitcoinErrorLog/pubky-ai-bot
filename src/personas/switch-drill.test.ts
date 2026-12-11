@@ -247,7 +247,7 @@ describe("persona switch drill: observed within 60 s at production cadence", () 
         label: `publish/${name}`,
         intervalMs: PUBLISH_TICK_MS,
         start: () => kitRunPublish(
-          { databaseUrl: process.env.DATABASE_URL!, disabledEnv: false, maxPublishAttempts: 5, selfTags: true },
+          { databaseUrl: process.env.DATABASE_URL!, nexusUrl: DRILL_NEXUS, writerEpoch: "v0", disabledEnv: false, maxPublishAttempts: 5, selfTags: true },
           {
             createStore: () => loopStore,
             listenHealth: () => {

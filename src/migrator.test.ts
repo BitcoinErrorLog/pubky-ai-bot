@@ -99,6 +99,53 @@ describe("DatabaseMigrator advisory lock", () => {
     }
   });
 
+  it("upgrades existing holds without exposing them to legacy workers or losing either unique index", async () => {
+    const name = dbName + "_held";
+    const admin = new pg.Client({ connectionString: adminConnection() });
+    await admin.connect();
+    try {
+      await admin.query(`CREATE DATABASE ${name}`);
+      created.push(name);
+    } finally {
+      await admin.end();
+    }
+    const source = fileURLToPath(new URL("./infrastructure/database/migrations", import.meta.url));
+    const legacy = fs.mkdtempSync(path.join(os.tmpdir(), "jeb-pre-held-"));
+    fixtureDirectories.push(legacy);
+    for (const file of fs.readdirSync(source)) {
+      if (file.endsWith(".sql") && parseInt(file, 10) < 122) {
+        fs.copyFileSync(path.join(source, file), path.join(legacy, file));
+      }
+    }
+    const pool = new pg.Pool({ connectionString: new URL("/" + name, adminConnection()).href });
+    try {
+      await new DatabaseMigrator(pool, legacy).runMigrations();
+      await pool.query(`INSERT INTO publish_requests (mention_key, parent_uri, content, status, attempts, recovery_action)
+        VALUES ('prior', 'prior', 'answer', 'retry', 5, 'hold'), ('normal', 'normal', 'next', 'retry', 1, NULL)`);
+      const migrator = new DatabaseMigrator(pool);
+      await migrator.runMigrations();
+      await migrator.runMigrations();
+      const rows = await pool.query("SELECT mention_key, status, attempts FROM publish_requests ORDER BY id");
+      expect(rows.rows).toEqual([
+        { mention_key: "prior", status: "held", attempts: 5 },
+        { mention_key: "normal", status: "retry", attempts: 1 },
+      ]);
+      const indexes = await pool.query(`SELECT indexdef FROM pg_indexes WHERE schemaname='public'
+        AND indexname IN ('publish_requests_active_mention_key', 'publish_requests_active_persona_mention')`);
+      expect(indexes.rows).toHaveLength(2);
+      for (const { indexdef } of indexes.rows) expect(indexdef).toContain("'held'");
+      const duplicate = await pool.query(`INSERT INTO publish_requests (mention_key, parent_uri, content)
+        VALUES ('prior', 'prior', 'legacy fallback')
+        ON CONFLICT (mention_key) WHERE status IN ('queued','retry','publishing','published') DO NOTHING`);
+      expect(duplicate.rowCount).toBe(0);
+      await pool.query("UPDATE migrations SET filename='117_maintenance_windows.sql' WHERE id=117");
+      expect(await migrator.allMigrationsApplied()).toBe(false);
+      await expect(migrator.runMigrations()).rejects.toThrow(/117_maintenance_windows/);
+    } finally {
+      await pool.end();
+    }
+  });
+
   it("migration 050 dedupes pre-existing duplicate active rows before creating the indexes (R-07)", async () => {
     const dbName = `jeb_migdedupe_${Date.now()}`;
     const admin = new pg.Client({ connectionString: adminConnection() });

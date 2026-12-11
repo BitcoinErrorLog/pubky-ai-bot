@@ -27,6 +27,12 @@ All switches are restored to baseline on every exit path, including SIGINT/SIGTE
 uncaught errors. The drill refuses to start when any switch (or `kill_switch`) is
 already on — drilling over an existing stop would mask its cause.
 
+**Recovery sends real public posts from the configured bot.** A full live drill
+publishes two replies (global and replies) plus two untagged short posts
+(proactive and weekly). Database cleanup leaves those posts on the homeserver.
+Use a throwaway account for local runs. To test these paths with an in-memory
+homeserver and the suite database, run `npx vitest run scripts/killswitch-drill.test.ts`.
+
 ## Observables
 
 | Switch | Probe | Effect observable | Recovery observable |
@@ -37,8 +43,8 @@ already on — drilling over an existing stop would mask its cause.
 | `consumption` | ingest `/healthz` | `lastPollAgeMs` exceeds `--poll-stale-ms` (default 10 s) — the poll loop short-circuits before the Nexus fetch, so the age goes stale | `lastPollAgeMs` drops back below half the threshold |
 | `scout` | real `recommend_follows` executor, `storeSwitchOn` wired to the live table | tool returns the `SWITCH` refusal | refusal disappears (the probe's scout URL is forced to a closed loopback port, so recovery never touches the real service) |
 | `web` | real `search_web` executor, same wiring | tool returns the `SWITCH` refusal | refusal disappears (provider kept `moonshot` — `off` would refuse *before* the switch gate and mask the test — with the base URL forced to a closed loopback port) |
-| `proactive` | standalone `publish_requests` row | publisher refuses: `last_error` contains `proactive switch on` | row reaches `published` |
-| `weekly` | standalone `publish_requests` row with `approved_by='weekly'` | publisher refuses: `last_error` contains `weekly switch on` | row reaches `published` |
+| `proactive` | short standalone post approved by `killswitch-drill` | publisher retries with `Error: proactive switch on` | worker records the post in `published` |
+| `weekly` | short standalone post with `approved_by='weekly'` and a matching `weekly_posts` row | publisher retries with `Error: weekly switch on` | worker records the post and marks its weekly row published |
 
 Notes:
 
@@ -53,8 +59,14 @@ Notes:
   *other* pipelines too. The drill therefore polls each probe's baseline health check
   until the pipeline has recovered from the previous switch's test before flipping
   the next one.
-- Probe rows (`bot_id = 'drill'`, synthetic `pubky://drill…` URIs) are deleted after
-  each switch, pass or fail.
+- A write probe passes the refusal check only when the publisher sets `status = 'retry'`
+  and records the expected switch error. A permanent validation failure fails the drill.
+- Reply and generation probes use `bot_id = 'drill'` and a synthetic parent that
+  both writer versions accept. Standalone probes use the normal content hash and
+  timestamp ID. The weekly probe reserves `updates` / `0000-W00`, outside the ISO week
+  calendar, in the same statement as the request. An occupied slot aborts that probe.
+- The drill cleans up its own database records after each probe. A held publish
+  and its supporting rows stay available for operator reconciliation.
 
 ## Run locally (compose)
 
@@ -160,9 +172,10 @@ operator interrupt (switches are still restored).
    `kill_switch` — the drill clears it explicitly; a manual flip via SQL must too.
 4. The drill always restores the baseline before exiting, but confirm it:
    `SELECT name, on_flag FROM switches; SELECT disabled FROM kill_switch;`
-5. Leftover probe rows are safe to delete:
-   `DELETE FROM publish_requests WHERE mention_key LIKE 'pubky://drill%';`
-   (same for `work_queue` and `handled_mentions`).
+5. After an interruption, identify probe rows by `handled_mentions.bot_id = 'drill'`,
+   standalone content beginning with `kill-switch drill `, or the `updates` /
+   `0000-W00` slot. Check the exact request ID and mention key before cleanup.
+   Follow the README recovery procedure for any held write before removing its records.
 
 ## Production drill result (paste into the plan gate)
 

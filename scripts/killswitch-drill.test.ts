@@ -5,6 +5,9 @@ import { Store } from "../src/db.js";
 import type { Config } from "../src/config.js";
 import { loadPersonaRegistry } from "../src/personas/registry.js";
 import { createRuntimePersona, personaWorkSnapshot } from "../src/personas/runtime.js";
+import { buildV1NewPost } from "../src/bot-kit/publish/post-write.js";
+import { parseStandalonePostId } from "../src/post.js";
+import { parsePostUri } from "../src/types.js";
 import { createRunPublishHooks, publishOne } from "../src/publish.js";
 import { rejectInvalidPersonaWorkSnapshot } from "../src/reason.js";
 import type { Transport } from "../src/homeserver.js";
@@ -325,6 +328,7 @@ describe("PublishRefusalProbe", () => {
       query: (text, params) => {
         queries.push(text);
         if (text.startsWith("SELECT status, last_error")) return Promise.resolve({ rows: [row] });
+        if (text.includes("INSERT INTO publish_requests")) return Promise.resolve({ rows: [{ id: 1 }] });
         void params;
         return Promise.resolve({ rows: [] });
       },
@@ -335,18 +339,20 @@ describe("PublishRefusalProbe", () => {
     expect(queries.some((q) => q.includes("INSERT INTO publish_requests"))).toBe(true);
     expect(await probe.effect()).toBe(false);
     expect(await probe.recovered()).toBe(false);
+    row = { status: "failed", last_error: "Error: replies switch on" };
+    expect(await probe.effect()).toBe(false);
     row = { status: "retry", last_error: "Error: replies switch on" };
     expect(await probe.effect()).toBe(true);
     expect(await probe.recovered()).toBe(false);
     row = { status: "published", last_error: null };
     expect(await probe.recovered()).toBe(true);
     await probe.cleanup();
-    expect(queries.some((q) => q.startsWith("DELETE FROM publish_requests"))).toBe(true);
-    expect(queries.some((q) => q.startsWith("DELETE FROM handled_mentions"))).toBe(true);
+    expect(queries.some((q) => q.includes("DELETE FROM publish_requests"))).toBe(true);
+    expect(queries.some((q) => q.includes("DELETE FROM handled_mentions"))).toBe(true);
   });
 
   it("a vanished probe row is counter-evidence", async () => {
-    const db = fakeQuerier(() => []);
+    const db = fakeQuerier(text => text.includes("INSERT INTO publish_requests") ? [{ id: 1 }] : []);
     const probe = new PublishRefusalProbe(db, "unit", 8);
     await probe.arm();
     await expect(probe.effect()).rejects.toThrow(ProbeViolationError);
@@ -451,10 +457,21 @@ describe("reporting", () => {
   });
 });
 
+const testOwner = "8kkppkmiubfq4pxn6f73nqrhhhgkb5xyfprntc9si3np9ydbotto";
+
 describe("drillPostUri", () => {
-  it("produces canonical post URIs", () => {
-    const uri = drillPostUri("replies", 42);
-    expect(uri).toMatch(/^pubky:\/\/[a-z0-9]{52}\/pub\/pubky\.app\/posts\/[A-Z0-9]{13}$/);
+  it("produces distinct, reproducible parents accepted by the Social v1 writer", () => {
+    const labels = ["global", "replies", "generation", "scout", "web"];
+    const parents = labels.flatMap((label) => [drillPostUri(label, 42), drillPostUri(label, 43)]);
+    expect(new Set(parents).size).toBe(parents.length);
+    expect(drillPostUri("global", 42)).toBe(parents[0]);
+    for (const parent of parents) {
+      const built = buildV1NewPost(testOwner, { type: "reply", parent, content: "Drill reply" });
+      expect(built.object.parent).toBe(parent);
+      const { author, postId } = parsePostUri(parent);
+      expect(author).toMatch(/^[ybndrfg8ejkmcpqxot1uwisza345h769]{52}$/);
+      expect(parseStandalonePostId(postId)).toBe(postId);
+    }
   });
 });
 
@@ -481,18 +498,12 @@ describe("kill-switch drill (test database)", () => {
     await store.migrate();
     await store.pool.query("DELETE FROM switches");
     await store.pool.query("UPDATE kill_switch SET disabled = FALSE WHERE id = 1");
-    await store.pool.query("DELETE FROM publish_requests WHERE mention_key LIKE 'pubky://drill%'");
-    await store.pool.query("DELETE FROM work_queue WHERE mention_key LIKE 'pubky://drill%'");
-    await store.pool.query("DELETE FROM handled_mentions WHERE mention_key LIKE 'pubky://drill%'");
     controller = new DbSwitchController(store);
   });
 
   afterAll(async () => {
     await store.pool.query("DELETE FROM switches");
     await store.pool.query("UPDATE kill_switch SET disabled = FALSE WHERE id = 1");
-    await store.pool.query("DELETE FROM publish_requests WHERE mention_key LIKE 'pubky://drill%'");
-    await store.pool.query("DELETE FROM work_queue WHERE mention_key LIKE 'pubky://drill%'");
-    await store.pool.query("DELETE FROM handled_mentions WHERE mention_key LIKE 'pubky://drill%'");
     await store.close();
   });
 
@@ -604,11 +615,11 @@ describe("drill probes under a persona-bound reason and publish runtime", () => 
   let store: Store;
   const querier = (): Querier => store.pool as unknown as Querier;
   const noPut: Transport = {
-    botPk: "a".repeat(52),
+    botPk: testOwner,
     putJson: async () => {
       throw new Error("drill probe must not PUT while the switch is on");
     },
-    putBytes: async () => {},
+    putBytes: async () => { throw new Error("unexpected PUT"); },
     getJson: async () => null,
     deleteJson: async () => {},
     listPosts: async () => [],
@@ -625,10 +636,6 @@ describe("drill probes under a persona-bound reason and publish runtime", () => 
   afterAll(async () => {
     await store.pool.query("DELETE FROM switches");
     await store.pool.query("UPDATE kill_switch SET disabled = FALSE WHERE id = 1");
-    await store.pool.query("DELETE FROM publish_requests WHERE mention_key LIKE 'pubky://drill%'");
-    await store.pool.query("DELETE FROM evidence WHERE mention_key LIKE 'pubky://drill%'");
-    await store.pool.query("DELETE FROM work_queue WHERE mention_key LIKE 'pubky://drill%'");
-    await store.pool.query("DELETE FROM handled_mentions WHERE mention_key LIKE 'pubky://drill%'");
     await store.close();
   });
 
@@ -651,53 +658,154 @@ describe("drill probes under a persona-bound reason and publish runtime", () => 
     await probe.cleanup();
   });
 
-  it("the replies probe reaches the switch refusal instead of the snapshot refusal", async () => {
-    const hooks = createRunPublishHooks(() => store, persona);
-    const drive = async (probe: PublishRefusalProbe, key: string): Promise<void> => {
-      // claimPublish takes the oldest global row; park other suites' rows and restore them.
-      const parked = (
-        await store.pool.query<{ id: string; status: string }>(
-          "UPDATE publish_requests p SET status = 'failed' FROM (SELECT id, status FROM publish_requests WHERE status IN ('queued', 'retry', 'publishing')) prior WHERE p.id = prior.id RETURNING p.id, prior.status",
-        )
-      ).rows;
-      try {
-        await probe.arm();
-        const row = await store.claimPublish(5);
-        expect(row?.mention_key).toBe(key);
-        try {
-          await publishOne(store, noPut, { disabledEnv: false, maxPublishAttempts: 5 } as Config, row!, hooks);
-        } catch (e) {
-          await store.markPublishRetry(row!.id, String(e), row!.attempts);
-        }
-      } finally {
-        for (const p of parked) {
-          await store.pool.query("UPDATE publish_requests SET status = $2 WHERE id = $1", [p.id, p.status]);
-        }
-      }
-    };
-    await store.setSwitch("replies", true);
+  async function withProbe(probe: Probe, run: () => Promise<void>): Promise<void> {
+    // claimPublish skips locked rows. Isolate this probe without changing other suites' data.
+    const lock = await store.pool.connect();
     try {
-      const unstamped = new PublishRefusalProbe(querier(), "drill-nopersona", 71717);
-      await drive(unstamped, drillPostUri("drill-nopersona", 71717));
-      expect(await unstamped.effect()).toBe(false);
-      const refused = await store.pool.query<{ status: string; last_error: string }>(
-        "SELECT status, last_error FROM publish_requests WHERE mention_key = $1",
-        [drillPostUri("drill-nopersona", 71717)],
-      );
-      expect(refused.rows[0]).toEqual({ status: "failed", last_error: "invalid or missing persona snapshot" });
-      await unstamped.cleanup();
-
-      const stamped = new PublishRefusalProbe(querier(), "drill-persona", 71718, snapshot);
-      await drive(stamped, drillPostUri("drill-persona", 71718));
-      expect(await stamped.effect()).toBe(true);
-      await stamped.cleanup();
-      expect(await store.get(drillPostUri("drill-persona", 71718))).toBeNull();
-      const evidence = await store.pool.query("SELECT 1 FROM evidence WHERE mention_key = $1", [
-        drillPostUri("drill-persona", 71718),
-      ]);
-      expect(evidence.rowCount).toBe(0);
+      await lock.query("BEGIN");
+      await lock.query("SELECT id FROM publish_requests WHERE status IN ('queued','retry','publishing') FOR UPDATE");
+      await probe.arm();
+      await run();
     } finally {
-      await store.setSwitch("replies", false);
+      try {
+        await lock.query("ROLLBACK");
+      } finally {
+        lock.release();
+        await probe.cleanup();
+      }
+    }
+  }
+
+  const hooks = createRunPublishHooks(() => store, persona);
+  const cfg = { disabledEnv: false, maxPublishAttempts: 5 } as Config;
+
+  it.each(["held", "published"])("cleans up only the owned reply and retains held writes (%s)", async (status) => {
+    const client = await store.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const probe = new PublishRefusalProbe(client as unknown as Querier, "cleanup", 42, snapshot);
+      const key = drillPostUri("cleanup", 42);
+      await probe.arm();
+      await client.query("UPDATE publish_requests SET status = $2 WHERE mention_key = $1", [key, status]);
+      await client.query(
+        "INSERT INTO publish_requests (mention_key, parent_uri, content, status) VALUES ($1, $1, 'other request', 'failed')",
+        [key],
+      );
+      await probe.cleanup();
+      const remaining = await client.query(
+        `SELECT p.status, e.id AS proof, h.bot_id FROM publish_requests p
+         LEFT JOIN evidence e ON e.id = p.evidence_id LEFT JOIN handled_mentions h ON h.mention_key = p.mention_key
+         WHERE p.mention_key = $1 ORDER BY p.id`,
+        [key],
+      );
+      expect(remaining.rows.map((r) => r.status)).toEqual(status === "held" ? ["held", "failed"] : ["failed"]);
+      if (status === "held") {
+        expect(remaining.rows[0].proof).not.toBeNull();
+        expect(remaining.rows[0].bot_id).toBe("drill");
+      }
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
     }
   });
+
+  it("refuses a second weekly origin atomically and leaves the first probe intact", async () => {
+    const first = new WeeklyPublishRefusalProbe(querier(), 100);
+    const second = new WeeklyPublishRefusalProbe(querier(), 101);
+    await withProbe(first, async () => {
+      const row = await store.claimPublish(5);
+      expect(row?.approved_by).toBe("weekly");
+      await expect(second.arm()).rejects.toMatchObject({ code: "23505" });
+      await second.cleanup();
+      expect(await store.claimPublish(5)).toBeNull();
+      const origin = await store.pool.query("SELECT mention_key FROM weekly_posts WHERE series = 'updates' AND week_key = '0000-W00'");
+      expect(origin.rows).toEqual([{ mention_key: row!.mention_key }]);
+    });
+  });
+
+  it("does not count a permanent snapshot rejection as a switch refusal", async () => {
+    const probe = new PublishRefusalProbe(querier(), "drill-nopersona", 71717);
+    const controller = new DbSwitchController(store);
+    const baseline = await controller.snapshot();
+    await controller.set("replies", true);
+    try {
+      await withProbe(probe, async () => {
+        const row = await store.claimPublish(5);
+        expect(row?.mention_key).toBe(drillPostUri("drill-nopersona", 71717));
+        await publishOne(store, noPut, cfg, row!, hooks);
+        expect(await probe.effect()).toBe(false);
+        const refused = await store.pool.query("SELECT status, last_error FROM publish_requests WHERE id = $1", [row!.id]);
+        expect(refused.rows[0]).toEqual({ status: "failed", last_error: "invalid or missing persona snapshot" });
+      });
+    } finally {
+      await controller.restore(baseline);
+    }
+  });
+
+  it.each(["global", "replies", "proactive", "weekly"] as const)(
+    "%s reaches the intended refusal, publishes once on v1 after restore and cleans up",
+    async (name) => {
+      const args = parseArgs(["--only", name], { DATABASE_URL: url } as NodeJS.ProcessEnv);
+      const probe = buildProbes(args, store, () => snapshot)[name]!;
+      const controller = new DbSwitchController(store);
+      const baseline = await controller.snapshot();
+      const files = new Map<string, Uint8Array>();
+      let writes = 0;
+      const home: Transport = {
+        ...noPut,
+        writerEpoch: async () => "v1",
+        postHead: async () => null,
+        listPostVersions: async () => [],
+        getBytes: async (path) => {
+          const bytes = files.get(path);
+          if (!bytes) throw Object.assign(new Error("Not found"), { status: 404 });
+          return bytes;
+        },
+        putBytes: async (path, bytes) => {
+          writes++;
+          files.set(path, bytes);
+        },
+      };
+      let key: string | undefined;
+      let requestId: number | undefined;
+      await controller.set(name, true);
+      try {
+        await withProbe(probe, async () => {
+          const row = await store.claimPublish(5);
+          if (!row) throw new Error("probe was not claimable");
+          key = row.mention_key;
+          requestId = row.id;
+          const reason = `${name === "global" ? "replies" : name} switch on`;
+          try {
+            await publishOne(store, home, cfg, row, hooks);
+          } catch (error) {
+            await store.markPublishRetry(row.id, String(error), row.attempts);
+          }
+          const refused = await store.pool.query("SELECT status, last_error FROM publish_requests WHERE id = $1", [row.id]);
+          expect(refused.rows[0]).toEqual({ status: "retry", last_error: `Error: ${reason}` });
+          expect(await probe.effect()).toBe(true);
+          expect(writes).toBe(0);
+          await controller.restore(baseline);
+          await store.pool.query("UPDATE publish_requests SET next_attempt_at = now() WHERE id = $1", [row.id]);
+          const retry = await store.claimPublish(5);
+          expect(retry?.id).toBe(row.id);
+          await publishOne(store, home, cfg, retry!, hooks);
+          expect(await probe.recovered()).toBe(true);
+          expect(writes).toBe(1);
+          expect([...files.keys()][0]).toMatch(/^\/pub\/social\/v1\/posts\//);
+          if (name === "weekly") {
+            const origin = await store.pool.query("SELECT status, week_key FROM weekly_posts WHERE mention_key = $1", [key]);
+            expect(origin.rows).toEqual([{ status: "published", week_key: "0000-W00" }]);
+          }
+        });
+        expect(await store.get(key!)).toBeNull();
+        for (const table of ["publish_requests", "evidence", "weekly_posts"]) {
+          expect((await store.pool.query(`SELECT 1 FROM ${table} WHERE mention_key = $1`, [key])).rowCount).toBe(0);
+        }
+        expect((await store.pool.query("SELECT 1 FROM published WHERE publish_request_id = $1", [requestId])).rowCount).toBe(0);
+      } finally {
+        await controller.restore(baseline);
+      }
+    },
+  );
 });
