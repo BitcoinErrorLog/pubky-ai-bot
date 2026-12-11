@@ -17,14 +17,14 @@ import { scanForSecrets, SECRET_DECLINE_REPLY } from "../security/secret-scrub.j
 import { awaitWithGrace, StoppingError } from "../shutdown.js";
 import {
   assertAttachmentCount,
-  buildCollectionPost,
+  buildQueuedCollection,
   buildStandalonePost,
   collectionMentionKey,
   parseStandalonePostId,
   type CollectionLayout,
   type StandalonePostKind,
 } from "./post.js";
-import { ARTIFACT_TAG_UNANSWERED_BACKOFF_MS, getPublishRequestPostId, type LockedArtifactTag, type PublishStore, type Queryable } from "./publish-store.js";
+import { ARTIFACT_TAG_UNANSWERED_BACKOFF_MS, getPublishRequestPostId, type CollectionQueue, type LockedArtifactTag, type PublishStore, type Queryable } from "./publish-store.js";
 import { requireValidPersistedPostId, reuseValidPersistedPostId } from "./persisted-post-id.js";
 import {
   autoArtifactSourceMention,
@@ -264,43 +264,43 @@ export async function enqueueStandalonePost(
   return { mentionKey, postId: requireValidPersistedPostId(mentionKey, persisted), inserted };
 }
 
-/**
- * Queue an operator-approved collection. The title is the stable idempotency
- * key; the post object id comes from the specs builder and is persisted.
- */
-export async function enqueueCollectionUpsert(
-  store: PublishStore,
-  opts: {
-    botPk?: string;
-    title: string;
-    description: string;
-    itemUris: string[];
-    layout?: CollectionLayout;
-    approvedBy: string;
-  },
-): Promise<{ mentionKey: string; postId: string; inserted: boolean; content: string }> {
+type CollectionUpsert = {
+  botPk?: string;
+  title: string;
+  description: string;
+  itemUris: string[];
+  layout?: CollectionLayout;
+  approvedBy: string;
+};
+
+/** Queue an operator-approved collection under its stable title lock. */
+export async function enqueueCollectionUpsert(store: PublishStore, opts: CollectionUpsert) {
+  return store.withCollectionUpdate(collectionMentionKey(opts.title), (queue) => enqueueLockedCollectionUpsert(queue, opts));
+}
+
+/** Caller holds the title lock. A refused insert must roll back supersession and membership together. */
+export async function enqueueLockedCollectionUpsert(queue: CollectionQueue, opts: CollectionUpsert) {
   const approvedBy = opts.approvedBy.trim();
   if (!approvedBy) throw new Error("approvedBy is required");
-  const built = buildCollectionPost(opts.botPk ?? "a".repeat(52), opts);
+  const built = buildQueuedCollection(opts.botPk ?? "a".repeat(52), opts);
   const title = opts.title.trim();
   const mentionKey = collectionMentionKey(title);
-  return store.withCollectionUpdate(mentionKey, async (queue) => {
-    const persisted = await queue.getPublishRequestPostId(mentionKey);
-    const postId = reuseValidPersistedPostId(persisted, built.id);
-    await queue.supersedePublishForReplace(mentionKey);
-    const inserted = await queue.insertPublishRequest({
-      mentionKey,
-      parentUri: mentionKey,
-      content: built.content,
-      evidenceId: null,
-      standalone: true,
-      postKind: "collection",
-      collectionId: title,
-      approvedBy,
-      replacePostId: postId,
-    });
-    return { mentionKey, postId, inserted, content: built.content };
+  const persisted = await queue.getPublishRequestPostId(mentionKey);
+  const postId = reuseValidPersistedPostId(persisted, built.id);
+  await queue.supersedePublishForReplace(mentionKey);
+  const inserted = await queue.insertPublishRequest({
+    mentionKey,
+    parentUri: mentionKey,
+    content: built.content,
+    evidenceId: null,
+    standalone: true,
+    postKind: "collection",
+    collectionId: title,
+    approvedBy,
+    replacePostId: postId,
   });
+  if (!inserted) throw new Error("collection publish request was not inserted");
+  return { mentionKey, postId, inserted, content: built.content };
 }
 
 /**
@@ -553,7 +553,7 @@ export async function publishOne(
   if (!standalone) {
     if (hooks.validatePersonaSnapshot && !hooks.validatePersonaSnapshot(row.persona_snapshot)) {
       hooks.incrementSecurityEvent("persona_snapshot_invalid");
-      await store.markPublishFailed(row.id, "invalid or missing persona snapshot");
+      await store.markPublishFailed(row.id, "invalid or missing persona snapshot", row.attempts);
       lg.error(
         { event: "persona_snapshot_rejected", outcome: "invalid" },
         "publish refused: invalid or missing persona snapshot",
@@ -563,14 +563,14 @@ export async function publishOne(
     const claimed = await store.get(row.mention_key);
     if (!claimed) throw new Error("mention_key not claimed");
     if (claimed.status === "published") {
-      await store.markPublishDone(row.id);
+      await store.markPublishDone(row.id, { attempt: row.attempts });
       return;
     }
     // F-12: skip only when the mention was explicitly skipped/failed after this
     // request was queued. Any other status (processing, or a crash leaving the
     // claim row as-is) must still PUT / reconcile.
     if (claimed.status === "skipped" || claimed.status === "failed") {
-      await store.markPublishDone(row.id);
+      await store.markPublishDone(row.id, { attempt: row.attempts });
       lg.info({ status: claimed.status }, "publish skipped: mention skipped or failed");
       return;
     }
@@ -581,7 +581,7 @@ export async function publishOne(
   // replace id before it is interpolated into a homeserver storage path. A
   // malformed id fails the row loudly and is never PUT.
   if (replaceId && !/^[A-Z0-9]{13}$/.test(replaceId)) {
-    await store.markPublishFailed(row.id, "invalid replace_post_id shape");
+    await store.markPublishFailed(row.id, "invalid replace_post_id shape", row.attempts);
     lg.error(
       { event: "security_event", reason: "invalid_replace_post_id" },
       "publish refused: replace_post_id failed /^[A-Z0-9]{13}$/ shape check",
@@ -594,7 +594,7 @@ export async function publishOne(
   if (standalone) {
     const approvedBy = typeof row.approved_by === "string" ? row.approved_by.trim() : "";
     if (!approvedBy) {
-      await store.markPublishFailed(row.id, "standalone publish requires approved_by");
+      await store.markPublishFailed(row.id, "standalone publish requires approved_by", row.attempts);
       lg.error(
         { event: "security_event", reason: "missing_approved_by" },
         "publish refused: standalone row has null/empty approved_by",
@@ -610,7 +610,7 @@ export async function publishOne(
         collectionId: row.collection_id,
       });
       if (row.mention_key !== expectedKey && row.mention_key !== `weekly-recovery:${expectedKey}`) {
-        await store.markPublishFailed(row.id, "standalone mention_key does not match content-seed hash");
+        await store.markPublishFailed(row.id, "standalone mention_key does not match content-seed hash", row.attempts);
         lg.error(
           { event: "security_event", reason: "mention_key_mismatch" },
           "publish refused: standalone mention_key does not match content-seed hash",
@@ -637,7 +637,7 @@ export async function publishOne(
       try {
         parseStandalonePostId(replaceId);
       } catch {
-        await store.markPublishFailed(row.id, "invalid replace_post_id shape");
+        await store.markPublishFailed(row.id, "invalid replace_post_id shape", row.attempts);
         lg.error(
           { event: "security_event", reason: "invalid_replace_post_id" },
           "publish refused: replace_post_id is not a valid Pubky post id",
@@ -706,7 +706,7 @@ export async function publishOne(
   let content = row.content;
   if (row.scrubbed) {
     if (collection) {
-      await store.markPublishFailed(row.id, "secret-scrubber blocked collection upsert");
+      await store.markPublishFailed(row.id, "secret-scrubber blocked collection upsert", row.attempts);
       lg.warn({ event: "security_event" }, "secret-scrubber blocked collection; decline is not a valid collection envelope");
       return;
     }
@@ -721,7 +721,7 @@ export async function publishOne(
       await store.appendEvidenceSecurityEvents(row.evidence_id ?? null, rules);
       await store.setPublishCategories(row.id, ["declined"]);
       if (collection) {
-        await store.markPublishFailed(row.id, "secret-scrubber blocked collection upsert");
+        await store.markPublishFailed(row.id, "secret-scrubber blocked collection upsert", row.attempts);
         return;
       }
       content = decline;
@@ -747,13 +747,17 @@ export async function publishOne(
   // Reserve the concrete revision before the first network mutation. Reauth and reclaim use this same target.
   const candidate = row.write_target ?? await withSession(() => prepareWrite(transport, op, epoch));
   const target = row.reconcile_only ? candidate : await store.reserveWriteTarget(row.id, row.attempts, candidate);
-  if (!row.reconcile_only) await checkWriteSwitches();
   const moveUnusedTarget = row.resume_migration
     ? (next: WriteTarget) => store.reserveWriteTarget(row.id, row.attempts, next, target)
     : undefined;
-  const published = await withSession(() => writePrepared(transport, op, target, row.reconcile_only, moveUnusedTarget));
+  const published = await withSession(async () => {
+    // Reauthentication may outlive the operator's decision to pause writes.
+    if (!row.reconcile_only) await checkWriteSwitches();
+    return writePrepared(transport, op, target, row.reconcile_only, moveUnusedTarget);
+  });
   const publishMs = Date.now() - putStarted;
-  await store.markPublishDone(row.id, { attempt: row.attempts, replyUri: published.uri });
+  const completed = await store.markPublishDone(row.id, { attempt: row.attempts, replyUri: published.uri });
+  if (!completed) return;
   if (standalone) {
     const outboundDeclined = row.scrubbed === true || content === decline;
     if (outboundDeclined) await store.markLinkedDraftDeclined(row.id);
@@ -885,7 +889,13 @@ export async function runPublish(cfg: PublishLoopConfig, deps: PublishLoopDeps):
                 authFailed = true;
                 hooks.incrementAuthFailed();
                 log.error({ reason: classifyAuthFailure(e, transport.botPk), mention_key: row.mention_key }, "publisher auth failed");
-                await store.markPublishFailedAuth(row.id, e.message);
+                if (row.write_target) {
+                  // An earlier write may have reached the homeserver. Losing
+                  // read access cannot establish absence or allow a fallback.
+                  await store.holdPublish(row.id, row.attempts, "cannot authenticate to verify a reserved post");
+                } else {
+                  await store.markPublishFailedAuth(row.id, e.message, row.attempts);
+                }
               } else {
                 await store.markPublishRetry(row.id, String(e), row.attempts);
               }

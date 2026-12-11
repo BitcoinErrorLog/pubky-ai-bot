@@ -228,7 +228,7 @@ describe("Social v1 post publishing", () => {
       await store.holdPublish(row.id, row.attempts, "migration");
       await expect(enqueueCollectionUpsert(store, update)).rejects.toThrow("reconciliation");
       const held = await store.pool.query("SELECT id, status, recovery_action FROM publish_requests WHERE mention_key=$1", [original.mentionKey]);
-      expect(held.rows).toEqual([{ id: String(row.id), status: "retry", recovery_action: "hold" }]);
+      expect(held.rows).toEqual([{ id: String(row.id), status: "held", recovery_action: "hold" }]);
     } finally {
       await store.pool.query("DELETE FROM publish_requests WHERE collection_id=$1", [opts.title]);
       await store.close();
@@ -287,8 +287,18 @@ describe("Social v1 post publishing", () => {
       expect(await store.claimPublish(1)).toBeNull();
       expect(await store.hasActivePublish(parent)).toBe(true);
       expect((await store.listOverdueUnpublished(0)).some(row => row.mention_key === parent)).toBe(false);
+      expect(await store.listStaleProcessingMentions(0)).not.toContain(parent);
+      expect(await store.insertPublishRequest({
+        mentionKey: parent, parentUri: parent, content: "competing fallback", evidenceId: null,
+      })).toBe(false);
+      // Pre-v1 publishers know neither recovery_action nor the new status.
+      const legacy = await store.pool.query(
+        `SELECT id FROM publish_requests WHERE id = $1 AND status IN ('queued', 'retry', 'publishing')`,
+        [first.id],
+      );
+      expect(legacy.rows).toHaveLength(0);
       await expect(store.reopenMentionForReplace(parent, author, owner, parent)).rejects.toThrow("reconciliation");
-      await store.pool.query("UPDATE publish_requests SET recovery_action='resume', attempts=0 WHERE id=$1", [first.id]);
+      await store.pool.query("UPDATE publish_requests SET status='retry', recovery_action='resume', attempts=0, reserving_claims=0 WHERE id=$1 AND status='held'", [first.id]);
       await store.pool.query("UPDATE handled_mentions SET publisher_tracks_reply=true WHERE mention_key=$1", [parent]);
       expect(await store.countHeldPublishes()).toBe(heldBefore);
       const resumed = (await store.claimPublish(1))!;
@@ -309,6 +319,68 @@ describe("Social v1 post publishing", () => {
       await store.close();
     }
   });
+
+  it("allows one final read-only claim, then holds a crashed verifier without freeing the reservation", async () => {
+    const store = new Store(process.env.DATABASE_URL!);
+    const parent = buildUri(author, "post", buildPost(author, { content: "Lost verification" }).id);
+    const expire = () => store.pool.query(
+      "UPDATE publish_requests SET updated_at = now() - interval '5 minutes' WHERE mention_key = $1", [parent],
+    );
+    try {
+      await store.claim(parent, author, owner, parent);
+      await store.insertPublishRequest({ mentionKey: parent, parentUri: parent, content: "Reply", evidenceId: null });
+      const first = (await store.claimPublish(1))!;
+      expect(first.mention_key).toBe(parent);
+      const target = await prepareWrite(new Home(), { type: "reply", parent, content: "Reply" }, "v1");
+      await store.reserveWriteTarget(first.id, first.attempts, target);
+      await expire();
+      await store.failExhaustedPublishes(1);
+      const last = (await store.claimPublish(1))!;
+      expect(last).toMatchObject({ id: first.id, attempts: 2, reconcile_only: true, write_target: target });
+      await store.failExhaustedPublishes(1);
+      expect(await store.claimPublish(1)).toBeNull();
+      await expire();
+      // Even if the sweeper hasn't run yet, a second verifier must not take the lease.
+      expect(await store.claimPublish(1)).toBeNull();
+      await store.failExhaustedPublishes(1);
+      const row = await store.pool.query(
+        "SELECT status, write_target, attempts, recovery_action FROM publish_requests WHERE id=$1", [first.id],
+      );
+      expect(row.rows[0]).toEqual({ status: "held", write_target: target, attempts: 2, recovery_action: "hold" });
+      expect(await store.hasActivePublish(parent)).toBe(true);
+      expect(await store.claimPublish(1)).toBeNull();
+    } finally {
+      await store.pool.query("DELETE FROM publish_requests WHERE mention_key=$1", [parent]);
+      await store.pool.query("DELETE FROM handled_mentions WHERE mention_key=$1", [parent]);
+      await store.close();
+    }
+  });
+
+  it.each(["markPublishFailed", "markPublishFailedAuth"] as const)(
+    "fences %s against stale attempts and completed holds",
+    async (method) => {
+      const store = new Store(process.env.DATABASE_URL!);
+      const key = "fence-" + method;
+      try {
+        await store.insertPublishRequest({ mentionKey: key, parentUri: key, content: "Reply", evidenceId: null });
+        const first = (await store.claimPublish(5))!;
+        expect(first.mention_key).toBe(key);
+        await store.pool.query("UPDATE publish_requests SET updated_at = now() - interval '5 minutes' WHERE id=$1", [first.id]);
+        const current = (await store.claimPublish(5))!;
+        expect(current.attempts).toBe(first.attempts + 1);
+        const status = async () => (await store.pool.query("SELECT status FROM publish_requests WHERE id=$1", [first.id])).rows[0].status;
+        await store[method](first.id, "late", first.attempts);
+        expect(await status()).toBe("publishing");
+        await store.holdPublish(current.id, current.attempts, "verify");
+        await store[method](current.id, "late", current.attempts);
+        await store.markPublishDone(current.id, { attempt: current.attempts });
+        expect(await status()).toBe("held");
+      } finally {
+        await store.pool.query("DELETE FROM publish_requests WHERE mention_key=$1", [key]);
+        await store.close();
+      }
+    },
+  );
 
   it("refuses to replace a mention that has no recorded bot identity", async () => {
     const store = new Store(process.env.DATABASE_URL!);

@@ -139,7 +139,7 @@ export async function hasActiveWork(db: Queryable, mentionKey: string, staleMs: 
 export async function hasActivePublish(db: Queryable, mentionKey: string): Promise<boolean> {
   const r = await db.query(
     `SELECT 1 FROM publish_requests
-       WHERE mention_key = $1 AND status IN ('queued', 'retry', 'publishing', 'published')
+       WHERE mention_key = $1 AND status IN ('queued', 'retry', 'publishing', 'published', 'held')
        LIMIT 1`,
     [mentionKey],
   );

@@ -42,7 +42,7 @@ import {
   type WorkStore,
 } from "./bot-kit/queue/work-store.js";
 import type { PolicyStore } from "./bot-kit/policy/policy.js";
-import { collectionMentionKey } from "./bot-kit/publish/post.js";
+import { collectionItemLimit, collectionMentionKey } from "./bot-kit/publish/post.js";
 import {
   claimPendingArtifactTag as claimPendingArtifactTagSql,
   claimPendingTags as claimPendingTagsSql,
@@ -251,7 +251,7 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     }
   }
 
-  async withCollectionUpdate<T>(mentionKey: string, run: (queue: CollectionQueue) => Promise<T>): Promise<T> {
+  async withCollectionUpdate<T>(mentionKey: string, run: (queue: CollectionQueue, client: Queryable) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
@@ -260,7 +260,7 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
         getPublishRequestPostId: (key) => getPublishRequestPostIdSql(client, key),
         supersedePublishForReplace: (key) => supersedePublishForReplaceSql(client, key),
         insertPublishRequest: (row) => insertPublishRequestSql(client, row),
-      });
+      }, client);
       await client.query("COMMIT");
       return result;
     } catch (error) {
@@ -346,7 +346,7 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
          AND COALESCE(w.created_at, h.created_at) < now() - ($1::text || ' milliseconds')::interval
          AND NOT EXISTS (
            SELECT 1 FROM publish_requests p
-           WHERE p.mention_key = h.mention_key AND p.status IN ('queued', 'retry', 'publishing', 'published')
+           WHERE p.mention_key = h.mention_key AND p.status IN ('queued', 'retry', 'publishing', 'published', 'held')
          )`,
       [String(deadlineMs)],
     );
@@ -670,8 +670,8 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     return countHeldPublishesSql(this.ingestDb());
   }
 
-  async markPublishDone(id: number, result?: { attempt: number; replyUri: string }): Promise<void> {
-    await markPublishDoneSql(this.ingestDb(), id, result);
+  async markPublishDone(id: number, result: { attempt: number; replyUri?: string }): Promise<boolean> {
+    return markPublishDoneSql(this.ingestDb(), id, result);
   }
 
   async mergeEvidencePhaseMs(evidenceId: number | null, patch: Record<string, number>): Promise<void> {
@@ -742,12 +742,12 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
   }
 
   /** Terminal failure for a row that must never be retried (e.g. invalid shape). */
-  async markPublishFailed(id: number, err: string): Promise<void> {
-    await markPublishFailedSql(this.ingestDb(), id, err);
+  async markPublishFailed(id: number, err: string, attempt: number): Promise<void> {
+    await markPublishFailedSql(this.ingestDb(), id, err, attempt);
   }
 
-  async markPublishFailedAuth(id: number, err: string): Promise<void> {
-    await markPublishFailedAuthSql(this.ingestDb(), id, err);
+  async markPublishFailedAuth(id: number, err: string, attempt: number): Promise<void> {
+    await markPublishFailedAuthSql(this.ingestDb(), id, err, attempt);
   }
 
   async insertArtifactTag(row: { postUri: string; label: string; approvedBy: string }): Promise<boolean> {
@@ -1275,36 +1275,38 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     };
   }
 
-  async listCollectionItemUris(key: string): Promise<string[]> {
-    const r = await this.pool.query<{ post_uri: string }>(
+  async listCollectionItemUris(key: string, db: Queryable = this.pool): Promise<string[]> {
+    const r = await db.query<{ post_uri: string }>(
       `SELECT post_uri FROM collection_items WHERE collection_key = $1 ORDER BY position, added_at`,
       [key],
     );
     return r.rows.map((row) => row.post_uri);
   }
 
-  async replaceCollectionItems(key: string, uris: string[]): Promise<void> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      await client.query(`DELETE FROM collection_items WHERE collection_key = $1`, [key]);
-      for (let i = 0; i < uris.length; i++) {
-        await client.query(
-          `INSERT INTO collection_items (collection_key, post_uri, position) VALUES ($1, $2, $3)`,
-          [key, uris[i], i],
-        );
-      }
-      await client.query("COMMIT");
-    } catch (e) {
-      try {
-        await client.query("ROLLBACK");
-      } catch {
-        /* ignore */
-      }
-      throw e;
-    } finally {
-      client.release();
-    }
+  async replaceCollectionItems(key: string, uris: string[], client: Queryable): Promise<void> {
+    await client.query(`DELETE FROM collection_items WHERE collection_key = $1`, [key]);
+    await client.query(
+      `INSERT INTO collection_items (collection_key, post_uri, position)
+       SELECT $1, uri, ordinal - 1 FROM unnest($2::text[]) WITH ORDINALITY AS items(uri, ordinal)`,
+      [key, uris],
+    );
+  }
+
+  async pendingCollectionKeys(): Promise<string[]> {
+    const r = await this.pool.query<{ collection_key: string }>(
+      "SELECT collection_key FROM collection_rules WHERE cardinality(pending_items) > 0 ORDER BY collection_key",
+    );
+    return r.rows.map((row) => row.collection_key);
+  }
+
+  /** Hold the rule row until commit so a concurrent publication cannot be cleared by this batch. */
+  async takePendingCollectionItems(key: string, client: Queryable): Promise<string[]> {
+    const r = await client.query<{ pending_items: string[] }>(
+      "SELECT pending_items FROM collection_rules WHERE collection_key = $1 FOR UPDATE", [key],
+    );
+    const pending = r.rows[0]?.pending_items ?? [];
+    if (pending.length) await client.query("UPDATE collection_rules SET pending_items = '{}' WHERE collection_key = $1", [key]);
+    return pending;
   }
 
   async upsertPublished(row: {
@@ -1315,9 +1317,13 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
     selfTags: string[];
     series: string | null;
     publishRequestId: number;
+    collectionKeys: string[];
   }): Promise<void> {
+    // The published article and its outstanding additions survive a crash together.
+    // Like collection_items, the pending list keeps at most the newest SDK limit.
     await this.pool.query(
-      `INSERT INTO published (uri, post_id, kind, content, self_tags, series, publish_request_id)
+      `WITH article AS (
+       INSERT INTO published (uri, post_id, kind, content, self_tags, series, publish_request_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (uri) DO UPDATE SET
          post_id = EXCLUDED.post_id,
@@ -1326,15 +1332,22 @@ export class Store implements IngestStore, SwitchStore, PolicyStore, WorkStore, 
          self_tags = EXCLUDED.self_tags,
          series = EXCLUDED.series,
          publish_request_id = EXCLUDED.publish_request_id,
-         published_at = now()`,
-      [row.uri, row.postId, row.kind, row.content, row.selfTags, row.series, row.publishRequestId],
+         published_at = now()
+       )
+       UPDATE collection_rules
+       SET pending_items = (array_append(pending_items, $1))[greatest(1, cardinality(pending_items) + 2 - $9):]
+       WHERE collection_key IN (
+         SELECT collection_key FROM collection_rules WHERE collection_key = ANY($8::text[])
+         ORDER BY collection_key FOR UPDATE
+       ) AND NOT $1 = ANY(pending_items)`,
+      [row.uri, row.postId, row.kind, row.content, row.selfTags, row.series, row.publishRequestId, row.collectionKeys, collectionItemLimit()],
     );
   }
 
-  async listPublished(): Promise<
+  async listPublished(db: Queryable = this.pool): Promise<
     Array<{ uri: string; kind: "short" | "long"; self_tags: string[]; series: string | null }>
   > {
-    const r = await this.pool.query(
+    const r = await db.query(
       `SELECT uri, kind, self_tags, series FROM published ORDER BY published_at, uri`,
     );
     return r.rows.map((row) => ({

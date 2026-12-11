@@ -73,7 +73,7 @@ export async function enqueueWeeklyArticle(
     if (!queued.inserted) {
       const current = await client.query(
         `SELECT p.status, h.reply_uri FROM publish_requests p LEFT JOIN handled_mentions h USING (mention_key)
-         WHERE p.mention_key = $1 AND p.status IN ('queued','retry','publishing','published') FOR UPDATE OF p`,
+         WHERE p.mention_key = $1 AND p.status IN ('queued','retry','publishing','published','held') FOR UPDATE OF p`,
         [queued.mentionKey],
       );
       published = current.rows[0]?.status === "published";

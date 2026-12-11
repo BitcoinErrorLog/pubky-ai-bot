@@ -130,7 +130,7 @@ export async function listStaleProcessingMentions(db: Queryable, staleMs: number
          )
          AND NOT EXISTS (
            SELECT 1 FROM publish_requests p
-           WHERE p.mention_key = h.mention_key AND p.status IN ('queued', 'retry', 'publishing', 'published')
+           WHERE p.mention_key = h.mention_key AND p.status IN ('queued', 'retry', 'publishing', 'published', 'held')
          )`,
     [String(staleMs)],
   );

@@ -119,10 +119,10 @@ export interface PublishStore extends ArtifactTagWriter {
   reserveWriteTarget(id: number, attempt: number, target: WriteTarget, previous?: WriteTarget): Promise<WriteTarget>;
   holdPublish(id: number, attempt: number, reason: string): Promise<void>;
   countHeldPublishes(): Promise<number>;
-  markPublishDone(id: number, result?: { attempt: number; replyUri: string }): Promise<void>;
+  markPublishDone(id: number, result: { attempt: number; replyUri?: string }): Promise<boolean>;
   markPublishRetry(id: number, err: string, attempts: number): Promise<void>;
-  markPublishFailed(id: number, err: string): Promise<void>;
-  markPublishFailedAuth(id: number, err: string): Promise<void>;
+  markPublishFailed(id: number, err: string, attempt: number): Promise<void>;
+  markPublishFailedAuth(id: number, err: string, attempt: number): Promise<void>;
   markPublishScrubbed(id: number): Promise<void>;
   setPublishCategories(id: number, categories: string[]): Promise<void>;
   clearFailFirst(id: number): Promise<void>;
@@ -147,9 +147,9 @@ export interface PublishStore extends ArtifactTagWriter {
 export async function supersedePublishForReplace(db: Queryable, mentionKey: string): Promise<void> {
   const result = await db.query(
     `WITH current AS MATERIALIZED (
-       SELECT id, (status = 'publishing' OR (status <> 'published' AND
+       SELECT id, (status IN ('publishing', 'held') OR (status <> 'published' AND
                    (write_target IS NOT NULL OR recovery_action IS NOT NULL))) AS busy
-       FROM publish_requests WHERE mention_key = $1 AND status IN ('queued', 'retry', 'publishing', 'published')
+       FROM publish_requests WHERE mention_key = $1 AND status IN ('queued', 'retry', 'publishing', 'published', 'held')
        FOR UPDATE
      ), changed AS (
        UPDATE publish_requests SET status = 'superseded', updated_at = now()
@@ -170,7 +170,7 @@ export async function insertPublishRequest(db: Queryable, row: PublishRequestIns
          standalone, post_kind, attachments, collection_id, approved_by
        )
        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10::jsonb, $11, $12)
-       ON CONFLICT (mention_key) WHERE status IN ('queued', 'retry', 'publishing', 'published') DO NOTHING
+       ON CONFLICT (mention_key) WHERE status IN ('queued', 'retry', 'publishing', 'published', 'held') DO NOTHING
        RETURNING id`,
     [
       row.mentionKey,
@@ -220,9 +220,9 @@ export async function claimPublish(
   const r = await db.query(
     `WITH candidate AS (
        SELECT id FROM publish_requests
-       WHERE recovery_action IS DISTINCT FROM 'hold' AND (attempts < $1 OR status = 'publishing' OR
-           (attempts = $1 AND (write_target IS NOT NULL OR last_error IS NOT NULL))) AND (
-           (status IN ('queued', 'retry') AND next_attempt_at <= now())
+       WHERE recovery_action IS DISTINCT FROM 'hold' AND attempts <= $1 AND (
+           (status IN ('queued', 'retry') AND next_attempt_at <= now()
+             AND (attempts < $1 OR write_target IS NOT NULL OR last_error IS NOT NULL))
            OR (status = 'publishing' AND updated_at < now() - ($2::text || ' milliseconds')::interval)
          )
        ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1
@@ -278,14 +278,26 @@ export async function claimPublish(
   };
 }
 
-export async function failExhaustedPublishes(db: Queryable, maxAttempts: number, _staleMs?: number): Promise<number> {
-  // A crashed worker leaves 'publishing'. Even at the cap it is reclaimed to verify, without
-  // writing. A completed verification that could not confirm the post comes back as 'retry'.
+export async function failExhaustedPublishes(
+  db: Queryable,
+  maxAttempts: number,
+  staleMs = 120_000,
+): Promise<number> {
+  // The claim at maxAttempts + 1 can only verify the last write. If that
+  // worker dies or cannot verify its reserved target, keep the active slot.
   const r = await db.query(
-    `UPDATE publish_requests SET status = 'failed', updated_at = now()
-       WHERE status = 'retry' AND recovery_action IS DISTINCT FROM 'hold' AND (attempts > $1 OR
-         (attempts = $1 AND write_target IS NULL AND last_error IS NULL))`,
-    [maxAttempts],
+    `UPDATE publish_requests
+       SET status = CASE WHEN status = 'publishing' OR write_target IS NOT NULL THEN 'held' ELSE 'failed' END,
+           recovery_action = CASE WHEN status = 'publishing' OR write_target IS NOT NULL THEN 'hold' ELSE recovery_action END,
+           last_error = CASE WHEN status = 'publishing' THEN 'final publish verification interrupted' ELSE last_error END,
+           updated_at = now()
+       WHERE recovery_action IS DISTINCT FROM 'hold' AND (
+         (status = 'retry' AND (attempts > $1 OR
+           (attempts = $1 AND write_target IS NULL AND last_error IS NULL)))
+         OR (status = 'publishing' AND attempts > $1
+           AND updated_at < now() - ($2::text || ' milliseconds')::interval)
+       )`,
+    [maxAttempts, String(staleMs)],
   );
   return r.rowCount ?? 0;
 }
@@ -308,7 +320,7 @@ export async function failExhaustedArtifactTags(
 
 export async function holdPublish(db: Queryable, id: number, attempt: number, reason: string): Promise<void> {
   await db.query(
-    "UPDATE publish_requests SET status = 'retry', recovery_action = 'hold', last_error = $3, updated_at = now() WHERE id = $1 AND attempts = $2 AND status = 'publishing'",
+    "UPDATE publish_requests SET status = 'held', recovery_action = 'hold', last_error = $3, updated_at = now() WHERE id = $1 AND attempts = $2 AND status = 'publishing'",
     [id, attempt, reason],
   );
 }
@@ -316,25 +328,29 @@ export async function holdPublish(db: Queryable, id: number, attempt: number, re
 /** Requests waiting for an operator. They keep their queue slot, so the deadline fallback stays off. */
 export async function countHeldPublishes(db: Queryable): Promise<number> {
   const r = await db.query(
-    "SELECT count(*)::int AS held FROM publish_requests WHERE status = 'retry' AND recovery_action = 'hold'",
+    "SELECT count(*)::int AS held FROM publish_requests WHERE status = 'held'",
   );
   return Number(r.rows[0]?.held ?? 0);
 }
 
-export async function markPublishDone(db: Queryable, id: number, result?: { attempt: number; replyUri: string }): Promise<void> {
-  if (result) {
-    // Only the current claim may acknowledge its mention. Both changes commit together.
-    await db.query(
-      `WITH done AS (
-         UPDATE publish_requests SET status = 'published', updated_at = now()
-         WHERE id = $1 AND attempts = $2 AND status = 'publishing' RETURNING mention_key
-       ) UPDATE handled_mentions h SET status = 'published', reply_uri = $3, updated_at = now()
-         FROM done WHERE h.mention_key = done.mention_key`,
-      [id, result.attempt, result.replyUri],
-    );
-    return;
-  }
-  await db.query(`UPDATE publish_requests SET status = 'published', updated_at = now() WHERE id = $1 AND status <> 'superseded'`, [id]);
+export async function markPublishDone(
+  db: Queryable,
+  id: number,
+  result: { attempt: number; replyUri?: string },
+): Promise<boolean> {
+  // Only the current claim can acknowledge the mention and run post-publish hooks.
+  // Standalone requests may have no mention, so report whether the queue UPDATE won.
+  const done = await db.query(
+    `WITH completed AS (
+       UPDATE publish_requests SET status = 'published', updated_at = now()
+       WHERE id = $1 AND attempts = $2 AND status = 'publishing' RETURNING mention_key
+     ), acknowledged AS (
+       UPDATE handled_mentions h SET status = 'published', reply_uri = $3, updated_at = now()
+       FROM completed WHERE $3::text IS NOT NULL AND h.mention_key = completed.mention_key
+     ) SELECT 1 FROM completed`,
+    [id, result.attempt, result.replyUri ?? null],
+  );
+  return done.rows.length === 1;
 }
 
 export async function markPublishScrubbed(db: Queryable, id: number): Promise<void> {
@@ -411,17 +427,19 @@ export async function markTagRetry(db: Queryable, id: number, err: string): Prom
   );
 }
 
-export async function markPublishFailed(db: Queryable, id: number, err: string): Promise<void> {
+export async function markPublishFailed(db: Queryable, id: number, err: string, attempt: number): Promise<void> {
   await db.query(
-    `UPDATE publish_requests SET status = 'failed', last_error = $2, updated_at = now() WHERE id = $1`,
-    [id, err.slice(0, 500)],
+    `UPDATE publish_requests SET status = 'failed', last_error = $3, updated_at = now()
+       WHERE id = $1 AND attempts = $2 AND status = 'publishing'`,
+    [id, attempt, err.slice(0, 500)],
   );
 }
 
-export async function markPublishFailedAuth(db: Queryable, id: number, err: string): Promise<void> {
+export async function markPublishFailedAuth(db: Queryable, id: number, err: string, attempt: number): Promise<void> {
   await db.query(
-    `UPDATE publish_requests SET status = 'failed_auth', last_error = $2, updated_at = now() WHERE id = $1`,
-    [id, err.slice(0, 500)],
+    `UPDATE publish_requests SET status = 'failed_auth', last_error = $3, updated_at = now()
+       WHERE id = $1 AND attempts = $2 AND status = 'publishing'`,
+    [id, attempt, err.slice(0, 500)],
   );
 }
 

@@ -161,6 +161,26 @@ describe("publisher auth re-signin (F3 / F-01)", () => {
     expect(t.puts).toBe(1);
   });
 
+  it("rechecks the pause when reauthentication retries a PUT", async () => {
+    const key = parent.slice(0, -3) + "0B7";
+    const t = new FakeTransport();
+    const put = vi.spyOn(t, "putJson").mockRejectedValueOnce(Object.assign(new Error("unauthorized"), { status: 401 }));
+    const hooks = createRunPublishHooks(() => store);
+    let paused = false;
+    hooks.envSwitchOn = (name) => paused && name === "replies";
+    t.reauth = async () => { paused = true; };
+    try {
+      await store.claim(key, "author", "bot");
+      await store.insertPublishRequest({ mentionKey: key, parentUri: key, content: "hello", evidenceId: null });
+      const row = (await store.claimPublish(5))!;
+      await expect(publishOne(store, t, cfg, row, hooks)).rejects.toThrow("replies switch on");
+      expect(put).toHaveBeenCalledTimes(1);
+    } finally {
+      await store.pool.query("DELETE FROM publish_requests WHERE mention_key = $1", [key]);
+      await store.pool.query("DELETE FROM handled_mentions WHERE mention_key = $1", [key]);
+    }
+  });
+
   it("marks failed_auth and does not re-dequeue after persistent 403", async () => {
     const key = "pubky://3333333333333333333333333333333333333333333333333333/pub/pubky.app/posts/0000000000003";
     await store.pool.query("DELETE FROM publish_requests WHERE mention_key = $1", [key]);
@@ -175,7 +195,7 @@ describe("publisher auth re-signin (F3 / F-01)", () => {
     const row = await store.claimPublish(5);
     expect(row).not.toBeNull();
     await expect(publishOne(store, t, cfg, row!)).rejects.toMatchObject({ code: "failed_auth" });
-    await store.markPublishFailedAuth(row!.id, "forbidden");
+    await store.markPublishFailedAuth(row!.id, "forbidden", row!.attempts);
     const again = await store.claimPublish(5);
     expect(again).toBeNull();
     const st = await store.pool.query<{ status: string }>(
@@ -462,6 +482,41 @@ describe("publisher waits for a confirmed writer epoch", () => {
       if (stop) await stop(); else await store.close();
       warning.mockRestore();
       vi.useRealTimers();
+    }
+  });
+
+  it("holds a reserved post when final verification cannot authenticate", async () => {
+    const observer = new Store(url);
+    const transport = new TagAwareTransport();
+    const key = `pubky://${"b".repeat(52)}/pub/pubky.app/posts/003641VSSK0KH`;
+    try {
+      await observer.migrate();
+      await failQueuedPublish(observer);
+      await observer.claim(key, "author", transport.botPk);
+      await observer.insertPublishRequest({ mentionKey: key, parentUri: key, content: "hello", evidenceId: null });
+      const first = (await observer.claimPublish(1))!;
+      const put = vi.spyOn(transport, "putJson").mockRejectedValueOnce(new Error("lost response"));
+      await expect(publishOne(observer, transport, cfg, first)).rejects.toThrow("lost response");
+      await observer.pool.query("UPDATE publish_requests SET updated_at=now()-interval '5 minutes' WHERE id=$1", [first.id]);
+      const read = vi.spyOn(transport, "getJson").mockRejectedValue(Object.assign(new Error("forbidden"), { status: 403 }));
+      const stop = await runPublishLoop({ databaseUrl: url, maxPublishAttempts: 1, selfTags: false, disabledEnv: false }, {
+        transport, createStore: () => new Store(url), hooks: createRunPublishHooks(() => observer),
+        listenHealth: () => { throw new Error("unexpected health listener"); },
+        listenAdmin: () => { throw new Error("unexpected admin listener"); }, closeServer: async () => {},
+      });
+      try {
+        await vi.waitFor(async () => {
+          const { rows } = await observer.pool.query("SELECT status FROM publish_requests WHERE id=$1", [first.id]);
+          expect(rows[0].status).toBe("held");
+        }, { timeout: 2000 });
+      } finally { await stop(); }
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(put).toHaveBeenCalledTimes(1);
+      expect(await observer.hasActivePublish(key)).toBe(true);
+    } finally {
+      await observer.pool.query("DELETE FROM publish_requests WHERE mention_key=$1", [key]);
+      await observer.pool.query("DELETE FROM handled_mentions WHERE mention_key=$1", [key]);
+      await observer.close();
     }
   });
 
@@ -1089,6 +1144,30 @@ describe("standalone posts, collections, and artifact tags", () => {
       status: "published",
       reply_uri: `pubky://${t.botPk}${t.lastPath}`,
     });
+  });
+
+  it("does not complete drafts or collections after another worker takes the claim", async () => {
+    const queued = await enqueueStandalonePost(store, { content: "A slow write.", kind: "short", approvedBy: "op" });
+    const row = (await store.claimPublish(5))!;
+    const t = new FakeTransport();
+    const hooks = createRunPublishHooks(() => store);
+    const draft = vi.spyOn(store, "markLinkedDraftPublished");
+    const record = vi.fn();
+    hooks.onStandalonePublished = record;
+    t.putJson = async (path, json) => {
+      await FakeTransport.prototype.putJson.call(t, path, json);
+      await store.pool.query("UPDATE publish_requests SET updated_at=now()-interval '5 minutes' WHERE id=$1", [row.id]);
+      expect((await store.claimPublish(5))?.id).toBe(row.id);
+    };
+    try {
+      expect(row.mention_key).toBe(queued.mentionKey);
+      await publishOne(store, t, cfg, row, hooks);
+      expect(draft).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+    } finally {
+      draft.mockRestore();
+      await store.pool.query("DELETE FROM publish_requests WHERE mention_key=$1", [queued.mentionKey]);
+    }
   });
 
   it("rejects a hexadecimal standalone post id before PUT", async () => {

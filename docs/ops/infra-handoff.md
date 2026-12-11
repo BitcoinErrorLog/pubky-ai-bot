@@ -183,6 +183,12 @@ UPDATE kill_switch SET disabled = FALSE WHERE id = 1;
 
 ### Rollback (any time inside the 7-day window)
 
+Here “legacy” identifies the old host. Run a build compatible with the
+restored database and Jeb’s current writer epoch there. A pre-Social-v1
+binary requires the pre-upgrade snapshot, stopped writers and a still-v0
+account. Once the account migrates to v1, use only v1-capable builds.
+See the [Jeb rollback guidance](../../README.md) before starting.
+
 All writers on both environments must be stopped before synchronizing state;
 never restart legacy services against stale pre-cutover databases or rely on
 partial table copies.

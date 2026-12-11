@@ -22,30 +22,40 @@ Intents: `answer` (default), `summarize`, `explain_pubky`, `research_pubky`, `re
 
 Env-driven (`JEB_*`). See `.env.example` (names only). Never commit a real `.env`.
 
-Jeb accepts mentions and replies from both social epochs. `JEB_WRITER_EPOCH` selects the format of Jeb's own writes and defaults to `v0`. To migrate an existing bot, pause all publishers and operator scripts, drain or reconcile outstanding writes, then run the official social migrator on the same account. Review the migration report and skipped objects. Once the private completion record, public v1 profile and Nexus epoch agree, set `JEB_WRITER_EPOCH=v1` for every Jeb writer and resume. After the epoch change Nexus ignores writes from a v0-only release. [Migration tool](https://github.com/pubky/pubky-social-specs/tree/9e29ffa99a8490121ecc1feed914314282d49d89/migrator)
+Jeb accepts mentions and replies from both social epochs. `JEB_WRITER_EPOCH` selects the format of Jeb's own writes and defaults to `v0`. To migrate an existing bot, stop new intake, scheduled jobs and operator writes. Let the current publisher drain the queue, resolve held requests and stop all writers. Then run the official social migrator on the same account. Review the migration report and skipped objects. Once the private completion record, public v1 profile and Nexus epoch agree, set `JEB_WRITER_EPOCH=v1` for every Jeb writer and resume. After the epoch change Nexus ignores writes from a v0-only release. [Migration tool](https://github.com/pubky/pubky-social-specs/tree/9e29ffa99a8490121ecc1feed914314282d49d89/migrator)
 
 #### Recover a pending publish during migration
 
-Stop the v0 writers and let the queue drain before migrating the account. On the publisher database, inspect any remaining requests:
+Take a pre-upgrade database snapshot. Stop the previous writers before applying migrations 117–122. Migration 122 rebuilds both active request indexes and moves earlier holds out of the retry queue. Allow time for the index locks. An old worker already holding a claim can still write by ID, so keep only one publisher for this identity. A migration ID recorded under a different filename requires a schema review before starting. Never resolve a conflict by editing the ledger alone.
+
+Inspect any pending requests on the publisher database.
 
 ```sql
 SELECT id, status, parent_uri, write_target->>'id' AS post_id,
        write_target->>'epoch' AS reserved_epoch, recovery_action, last_error
 FROM publish_requests
-WHERE status IN ('queued', 'publishing', 'retry') ORDER BY id;
+WHERE status IN ('queued', 'publishing', 'retry', 'held') ORDER BY id;
 ```
 
-A held request stays in the queue and blocks the deadline fallback. Check the migration report and the public homeserver under the bot key. A reservation identifies the legacy object at `/pub/pubky.app/posts/<post_id>` and its migrated revisions at `/pub/social/v1/posts/<post_id>/`. For a legacy reply discovered by parent, the error includes the existing reply URI. If a legacy reply exists but its v1 copy is missing, resolve that object in the migration report first. For a malformed historical revision, inspect the reported path and restore a valid version from the account backup. Keep the request held while the owner or contents are uncertain.
+A request in `held` keeps its unique slot and blocks the deadline fallback. When a final write may have succeeded, the next claim can only verify it. If that verifier crashes, its expired lease becomes a hold. An unconfirmed reserved write also stays held after verification fails. Check the migration report and the public homeserver under the bot key. A reservation identifies the legacy object at `/pub/pubky.app/posts/<post_id>` and its migrated revisions at `/pub/social/v1/posts/<post_id>/`. For a legacy reply discovered by parent, the error includes the existing reply URI. If a legacy reply exists but its v1 copy is missing, resolve that object in the migration report first. For a malformed historical revision, inspect the reported path and restore a valid version from the account backup. Keep the request held while the owner or contents are uncertain.
 
 After inspecting one request and confirming that all old writers have stopped, release that request by numeric id (psql variable `request_id`):
 
 ```sql
-UPDATE publish_requests SET recovery_action = 'resume', attempts = 0, next_attempt_at = now(), updated_at = now()
-WHERE id = :'request_id' AND status = 'retry' AND recovery_action = 'hold'
+UPDATE publish_requests
+SET status = 'retry', recovery_action = 'resume', attempts = 0, reserving_claims = 0,
+    next_attempt_at = now(), updated_at = now()
+WHERE id = :'request_id' AND status = 'held' AND recovery_action = 'hold'
 RETURNING id;
 ```
 
-The signer checks the data again. It confirms an existing matching migrated reply, or reuses the original id of an unwritten new post only after checking the legacy object and both public and private v1 trees. A conflicting object, a missing replacement, or an unresolved migration holds the request again. Verify that its final status is `published` and that the mention links to the intended reply. A replacement requested while publishing or held can be retried after recovery finishes.
+The signer checks the data again. It confirms an existing matching migrated reply, or reuses the original id of an unwritten new post only after checking the legacy object and both public and private v1 trees. A conflicting object, a missing replacement, or an unresolved migration holds the request again. Verify that its final status is `published` and that the mention links to the intended reply. Do not repeatedly resume a held edit. Use the procedure below if the migrated initial revision does not match.
+
+**Existing collection updates and `--replace` replies.** A pending v0 edit cannot automatically become a new v1 edit. Check the signer, original ID, parent or collection, initial migrated revision and current head against the approved change. If the initial revision matches, resume the request above to let the signer confirm it. If the object is missing, fix the migration first. If the outcome is uncertain, leave the hold in place.
+
+If the original object is present and the pending edit was conclusively never applied, stop every writer and save the request for audit. In one database transaction, lock the held row by ID, verify its `write_target` still matches your inspection, and mark that row `superseded` while retaining the target. For a reply, restore the matching `handled_mentions` row to `published` with the verified existing reply URI in that transaction, so the deadline worker cannot send another answer. Roll back on any mismatch. With the old publisher still stopped, request the edit again using `--role requeue --mention <parent> --replace --reply <existing-reply>`, or `--role collections rebuild <key>` for a managed collection. For a manual collection use the original title and approved items with `--role collections upsert`. Check that the replacement uses the same public post ID before resuming a single compatible publisher. Never clear the reserved target to force a new post.
+
+**Rollback.** Switching hosts with the current database requires a compatible build and a complete copy of the latest state. A pre-Social-v1 build is unsafe on this live schema, even while Jeb still writes v0. The new indexes, v1 parent addresses and reserved targets change its assumptions. While the account remains v0, a software downgrade requires stopping all writers, restoring the pre-upgrade snapshot and reconciling every subsequent write against the homeserver before restarting. After the account moves to v1, use only v1-capable builds with the matching schema and writer epoch.
 
 Newly ingested posts whose creation falls after installation of migration 119 (allowing the two-hour post ID clock tolerance) use the publisher queue as their reply record. Pre-upgrade posts, imported or manually requeued mentions, resumed requests, and requests claimed by an older release (which writes without reserving a target) check the homeserver for an earlier reply while they hold no reserved target. A retry that only this release has claimed skips that scan. Outside the resume procedure above, leave `attempts` and `reserving_claims` alone: the scan stays on only while they differ. Keep the database with its signer. If restoring an older database backup that missed writes, stop writers and set `public.publisher_history_cutover.started_at` to the restore time and set `handled_mentions.publisher_tracks_reply` to false in one transaction before replay.
 

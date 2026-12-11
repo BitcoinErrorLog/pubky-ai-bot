@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import pg from "pg";
 import { recoverLegacyWeeklyPost } from "../.prove-emit/weekly/store.js";
 import { JEB_PUBKY } from "../.prove-emit/weekly/types.js";
-import { claimPublish, markPublishDone, markPublishFailed, markPublishRetry, reserveWriteTarget } from "../.prove-emit/bot-kit/publish/publish-store.js";
+import { claimPublish, markPublishDone, markPublishFailed, markPublishFailedAuth, markPublishRetry, reserveWriteTarget } from "../.prove-emit/bot-kit/publish/publish-store.js";
 import { publishOne } from "../.prove-emit/bot-kit/publish/publisher.js";
 import { createRunPublishHooks } from "../.prove-emit/publish.js";
 import { standaloneMentionKey } from "../.prove-emit/bot-kit/publish/publisher.js";
@@ -114,6 +114,7 @@ await pool.query(
   [replacementKey],
 );
 
+let recordedUri;
 const store = {
   pool,
   ping: async () => true,
@@ -139,10 +140,10 @@ const store = {
   claimPublish: (max) => claimPublish(pool, max),
   failExhaustedPublishes: async () => 0,
   failExhaustedArtifactTags: async () => 0,
-  markPublishDone: (id) => markPublishDone(pool, id),
+  markPublishDone: (id, result) => markPublishDone(pool, id, result),
   markPublishRetry: (id, err, attempts) => markPublishRetry(pool, id, err, attempts),
-  markPublishFailed: (id, err) => markPublishFailed(pool, id, err),
-  markPublishFailedAuth: (id, err) => markPublishFailed(pool, id, err),
+  markPublishFailed: (id, err, attempt) => markPublishFailed(pool, id, err, attempt),
+  markPublishFailedAuth: (id, err, attempt) => markPublishFailedAuth(pool, id, err, attempt),
   markPublishScrubbed: noop,
   setPublishCategories: noop,
   clearFailFirst: noop,
@@ -162,7 +163,8 @@ const store = {
   appendEvidenceSecurityEvents: noop,
   markLinkedDraftPublished: noop,
   markLinkedDraftDeclined: noop,
-  upsertPublished: noop,
+  seedCollectionRules: noop,
+  upsertPublished: async ({ uri }) => { recordedUri = uri; },
   botRepliedTo: async () => false,
 };
 
@@ -174,6 +176,7 @@ const hooks = createRunPublishHooks(() => store);
 const t = new FakeTransport();
 await publishOne(store, t, { disabledEnv: false, maxPublishAttempts: 5 }, row, hooks);
 assert.equal(t.puts, 1);
+assert.equal(recordedUri, applied.replacementUri);
 
 const after = await pool.query(
   `SELECT r.status AS rec_status, r.replacement_post_uri, w.post_uri, w.status AS weekly_status
