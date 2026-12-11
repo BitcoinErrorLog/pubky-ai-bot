@@ -1587,11 +1587,12 @@ describe("standalone posts, collections, and artifact tags", () => {
     expect(t.puts).toBe(1);
   });
 
-  it("allows an interacted parent tag only after the source mention is published", async () => {
-    const sourceMention =
-      "pubky://cccccccccccccccccccccccccccccccccccccccccccccccccccc/pub/pubky.app/posts/SOURCE0000001";
+  it.each(["pubky.app", "social/v1"])("allows an interacted parent tag only after the %s source mention is published", async (path) => {
+    const author = "a5c5o4eocnk98c7u4fcayrduwgbu5kqy7qphcfs7trxqbcxcngko";
+    const sourceMention = `pubky://${author}/pub/${path}/posts/00363DRJZP1EC`;
+    const mentionKey = `pubky://${author}/pub/pubky.app/posts/00363DRJZP1EC`;
     await store.pool.query("DELETE FROM artifact_tags WHERE post_uri = $1", [foreign]);
-    await store.pool.query("DELETE FROM handled_mentions WHERE mention_key = $1", [sourceMention]);
+    await store.pool.query("DELETE FROM handled_mentions WHERE mention_key = $1", [mentionKey]);
     await enqueuePostTag(store, {
       postUri: foreign,
       label: "frying-pan",
@@ -1608,9 +1609,9 @@ describe("standalone posts, collections, and artifact tags", () => {
        VALUES ($1, 'published', $2, $3)
        ON CONFLICT (mention_key) DO UPDATE SET status = 'published', reply_uri = EXCLUDED.reply_uri`,
       [
-        sourceMention,
+        mentionKey,
         "pubky://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/pub/pubky.app/posts/REPLY00000002",
-        "cccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        author,
       ],
     );
     await store.pool.query(

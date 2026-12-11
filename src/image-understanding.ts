@@ -8,7 +8,7 @@ import type { CoreMessage } from "ai";
 import { parseUri } from "pubky-social-specs";
 import { tryParsePostUri } from "./types.js";
 import type { Config } from "./config.js";
-import type { ChainPost } from "./context.js";
+import { parseArticleBody, type ChainPost } from "./bot-kit/context/context.js";
 import { detectImageContentType, type ImageContentType } from "./upload.js";
 import { emitImageEvent } from "./image-observability.js";
 
@@ -401,16 +401,6 @@ function pubkyToCdn(raw: string, cfg: ImageConfig): URL | null {
   }
 }
 
-function articleBody(post: ChainPost): string {
-  if (post.kind !== "long") return post.content;
-  try {
-    const parsed = JSON.parse(post.content) as { body?: unknown };
-    return typeof parsed.body === "string" ? parsed.body : post.content;
-  } catch {
-    return post.content;
-  }
-}
-
 export function candidatesFromPost(post: ChainPost, source: ImageSource, cfg: ImageConfig): ImageCandidate[] {
   const attachments = post.attachments ?? [];
   if (!tryParsePostUri(post.uri)) return [];
@@ -419,7 +409,8 @@ export function candidatesFromPost(post: ChainPost, source: ImageSource, cfg: Im
     slot: `attachment:${index}`,
   }));
   let markdownIndex = 0;
-  for (const match of articleBody(post).matchAll(MARKDOWN_IMAGE)) {
+  const markdown = post.articleBody ?? parseArticleBody(post) ?? post.content;
+  for (const match of markdown.matchAll(MARKDOWN_IMAGE)) {
     const value = match[1]!;
     const slot = /^attachment:(0|[1-9][0-9]*)$/.exec(value);
     raw.push({
