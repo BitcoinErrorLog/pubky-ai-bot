@@ -224,7 +224,7 @@ export async function runReason(cfg: Config): Promise<() => Promise<void>> {
       : null;
   const admin =
     cfg.adminPort && Number.isFinite(cfg.adminPort)
-      ? listenAdmin(cfg.adminPort, cfg.adminToken, store, bind)
+      ? listenAdmin(cfg.adminPort, cfg.adminToken, store, "127.0.0.1")
       : null;
 
   const generationBlocked = async () =>
